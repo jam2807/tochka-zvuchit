@@ -112,6 +112,14 @@ class MainFallbackTextTests(unittest.TestCase):
         self.assertNotIn("The Cut", cleaned)
         self.assertNotIn("пишет", cleaned)
         self.assertTrue(cleaned.endswith("."))
+        cleaned2 = newstext.clean_speech_text(
+            "С 2027 года вступают новые правила Международной ассоциации воздушного транспорта (IATA), пишет АТОР."
+        )
+        self.assertIn("новые правила", cleaned2)
+        self.assertNotIn("IATA", cleaned2)
+        self.assertNotIn("пишет", cleaned2)
+        self.assertNotIn("АТОР", cleaned2)
+        self.assertTrue(cleaned2.endswith("."))
 
     def test_main_meta_and_sources(self):
         a = art("banks", title="Заголовок материала достаточной длины", lead="Анонс материала.", published_at=NOW - 5)
