@@ -55,6 +55,60 @@ export default {
   },
 };
 
+// Страховка на случай, если cron GitHub/Cloudflare в окружении не срабатывает:
+// обычные запросы к /api/now или /api/health (плеер опрашивает /api/now раз в минуту)
+// раз в 10 минут инициируют dispatch нужного workflow. Захват слота — атомарным
+// UPSERT в D1, поэтому параллельные запросы не создают дублей. В обычной среде,
+// где cron работает, лишние dispatch просто пропускаются конвейерами (идемпотентны).
+let autoDispatchMemoryAt = 0;
+
+async function claimAutoSlot(db, key, bucket, now) {
+  try {
+    const res = await db
+      .prepare(
+        `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+         WHERE settings.value != excluded.value`,
+      )
+      .bind(key, String(bucket), now)
+      .run();
+    return Number(res?.meta?.changes || 0) > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function maybeAutoDispatch(env, ctx, now) {
+  try {
+    if (!env?.GITHUB_TOKEN || !env?.GITHUB_REPO || !env?.DB) return;
+    if (now - autoDispatchMemoryAt < 25) return;
+    autoDispatchMemoryAt = now;
+    const tasks = [];
+    const newsBucket = Math.floor(now / 600);
+    if (await claimAutoSlot(env.DB, 'auto_news_bucket', newsBucket, now)) {
+      tasks.push(['news.yml', { reason: 'auto-traffic-10min' }]);
+    }
+    const minute = Math.floor((now % 3600) / 60);
+    if (minute >= 10 && minute < 20) {
+      const bucket = `a1:${Math.floor(now / 1800)}`;
+      if (await claimAutoSlot(env.DB, 'auto_analysis_bucket', bucket, now)) tasks.push(['analysis.yml', { reason: 'auto-traffic-10' }]);
+    } else if (minute >= 40 && minute < 50) {
+      const bucket = `a2:${Math.floor(now / 1800)}`;
+      if (await claimAutoSlot(env.DB, 'auto_analysis_bucket', bucket, now)) tasks.push(['analysis.yml', { reason: 'auto-traffic-40' }]);
+    }
+    const hour = Math.floor((now % 86400) / 3600);
+    if (hour >= 1 && hour < 4) {
+      const day = new Date(now * 1000).toISOString().slice(0, 10);
+      if (await claimAutoSlot(env.DB, 'auto_music_day', day, now)) tasks.push(['music.yml', { reason: 'auto-traffic-daily' }]);
+    }
+    for (const [workflow, inputs] of tasks) {
+      ctx.waitUntil(dispatchAndRecord(env.DB, env, workflow, inputs, now));
+    }
+  } catch (err) {
+    console.error('auto dispatch failed', err && err.message ? err.message : err);
+  }
+}
+
 async function handleScheduled(event, env) {
   const now = nowSec();
   const cron = String(event?.cron || '');
@@ -89,11 +143,13 @@ async function handleRequest(request, env) {
   }
 
   if (path === '/api/health' && method === 'GET') {
+    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(maybeAutoDispatch(env, ctx, nowSec()));
     return json({ ok: true, version: VERSION, now: Math.floor(Date.now() / 1000), station: STATION.name });
   }
 
   if (path === '/api/now') {
     if (method !== 'GET') return methodNotAllowed('GET, OPTIONS');
+    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(maybeAutoDispatch(env, ctx, nowSec()));
     try {
       const data = await buildNowResponse(env.DB, env, Math.floor(Date.now() / 1000));
       return json(data);
