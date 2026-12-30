@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-29T21:00:00Z",
+  "updatedAt": "2026-12-30T05:41:31Z",
   "tracks": [
     {
       "id": "demo_morning_118",
@@ -10,13 +10,54 @@
       "duration": 30.0,
       "bpm": 118,
       "daypart": "morning",
-      "genres": ["indie electronic", "nu-disco"],
+      "genres": [
+        "indie electronic",
+        "nu-disco"
+      ],
       "energy": 0.7,
       "lufs": -16,
       "generatedAt": "2026-12-29T21:00:00Z",
       "source": "ACE-Step 1.5",
       "license": "AI-generated (ACE-Step 1.5, MIT)",
       "prompt": "Upbeat instrumental indie electronic groove for a morning radio music bed, 118 BPM, warm analog synth arpeggios, crisp drum machine, clean electric guitar riffs, optimistic and bright, no vocals."
+    },
+    {
+      "id": "ace_morning_20261230_65ec16",
+      "title": "Свежий воздух",
+      "subtitle": "Утро на Точке Звучит",
+      "file": "ace_morning_20261230_65ec16.m4a",
+      "duration": 150.0,
+      "bpm": 112,
+      "daypart": "morning",
+      "genres": [
+        "indie electronic",
+        "nu-disco"
+      ],
+      "energy": 0.72,
+      "lufs": -16.0,
+      "generatedAt": "2026-12-30T05:39:58Z",
+      "source": "ACE-Step 1.5",
+      "license": "AI-generated (ACE-Step 1.5, MIT)",
+      "prompt": "Bright instrumental nu-disco and indie pop for a morning radio music bed, 112 BPM, funky bass line, shimmering synths, claps and light percussion, sunny and energizing, key of C major, instrumental only, no vocals, no lyrics, no spoken word, clean radio-friendly mix, polished production, steady arrangement, no sudden loud intro"
+    },
+    {
+      "id": "ace_day_20261230_bcc646",
+      "title": "Дневной свет",
+      "subtitle": "День на Точке Звучит",
+      "file": "ace_day_20261230_bcc646.m4a",
+      "duration": 150.0,
+      "bpm": 105,
+      "daypart": "day",
+      "genres": [
+        "melodic house",
+        "downtempo"
+      ],
+      "energy": 0.56,
+      "lufs": -16.0,
+      "generatedAt": "2026-12-30T05:40:17Z",
+      "source": "ACE-Step 1.5",
+      "license": "AI-generated (ACE-Step 1.5, MIT)",
+      "prompt": "Clean instrumental indie dance for a daytime radio music bed, 105 BPM, hypnotic bassline, crisp hats, bright chord stabs, optimistic and breezy, key of B minor, instrumental only, no vocals, no lyrics, no spoken word, clean radio-friendly mix, polished production, steady arrangement, no sudden loud intro"
     }
   ]
 }
