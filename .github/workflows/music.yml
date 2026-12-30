@@ -93,7 +93,7 @@ jobs:
       - name: Ingest licensed tracks from Jamendo
         shell: bash
         run: |
-          python -X utf8 -m pipeline.music ingest --limit "${INPUT_LIMIT}" --target "${INPUT_TARGET}"
+          python -X utf8 -m pipeline.music ingest --limit "${INPUT_LIMIT}" --target "${INPUT_TARGET}" --workers 4
 
       - name: Upload audio to Worker KV and publish manifest
         shell: bash
