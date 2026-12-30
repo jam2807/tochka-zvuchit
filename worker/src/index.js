@@ -110,24 +110,34 @@ async function maybeAutoDispatch(env, ctx, now) {
 }
 
 async function handleScheduled(event, env) {
-  const now = nowSec();
-  const cron = String(event?.cron || '');
-  const date = new Date(now * 1000);
-  const minute = date.getUTCMinutes();
-  const jobs = [];
-  if (cron === '15 1 * * *') {
-    jobs.push(['music.yml', { reason: 'cron-cloudflare' }]);
-  } else {
-    jobs.push(['news.yml', { reason: 'cron-cloudflare' }]);
-    if (minute === 10 || minute === 40) {
-      jobs.push(['analysis.yml', { reason: 'cron-cloudflare' }]);
+  try {
+    const now = nowSec();
+    const cron = String(event?.cron || '');
+    const minute = new Date(now * 1000).getUTCMinutes();
+    const jobs = [];
+    if (cron === '15 1 * * *') {
+      const day = new Date(now * 1000).toISOString().slice(0, 10);
+      if (await claimAutoSlot(env.DB, 'auto_music_day', day, now)) jobs.push(['music.yml', { reason: 'cron-cloudflare' }]);
+    } else {
+      const newsBucket = Math.floor(now / 600);
+      if (await claimAutoSlot(env.DB, 'auto_news_bucket', newsBucket, now)) jobs.push(['news.yml', { reason: 'cron-cloudflare' }]);
+      // Те же ключи, что у авто-запуска по трафику: исключает дублирование.
+      if (minute >= 10 && minute < 20) {
+        if (await claimAutoSlot(env.DB, 'auto_analysis_bucket', `a1:${Math.floor(now / 1800)}`, now)) {
+          jobs.push(['analysis.yml', { reason: 'cron-cloudflare' }]);
+        }
+      } else if (minute >= 40 && minute < 50) {
+        if (await claimAutoSlot(env.DB, 'auto_analysis_bucket', `a2:${Math.floor(now / 1800)}`, now)) {
+          jobs.push(['analysis.yml', { reason: 'cron-cloudflare' }]);
+        }
+      }
     }
-  }
-  for (const [workflow, inputs] of jobs) {
-    const result = await dispatchAndRecord(env.DB, env, workflow, inputs, now);
-    if (!result.ok) {
-      console.error('scheduled dispatch failed', workflow, result.message || result.reason || result.status);
+    for (const [workflow, inputs] of jobs) {
+      const result = await dispatchAndRecord(env.DB, env, workflow, inputs, now);
+      if (!result.ok) console.error('scheduled dispatch failed', workflow, result.message || result.reason || result.status);
     }
+  } catch (err) {
+    console.error('scheduled handler failed', err && err.message ? err.message : err);
   }
 }
 
