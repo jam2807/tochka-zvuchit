@@ -26,7 +26,7 @@ tochka.by/articles/rss/  +  страницы статей
 POST /api/pipeline/ingest → KV (аудио) + D1 (метаданные, seen)
 
 GitHub Actions: analysis.yml (каждые 30 минут, cooldown 25/55 минут)
-        │  свежие статьи → LLM (GitHub Models / Gemini / OpenRouter) → строгая проверка →
+        │  свежие статьи → LLM (Workers AI / Gemini / OpenRouter) → строгая проверка →
         │  Silero TTS: два голоса для диалога или один для монолога → ffmpeg
         ▼
 POST /api/pipeline/ingest (kind=analysis) → KV + D1
@@ -64,7 +64,7 @@ Worker (`worker/`) хранит состояние в D1, аудио капсу�
 - Лид берётся с страницы статьи `tochka.by` (первый содержательный абзац, до 2–3 предложений); если страница недоступна — из RSS. `robots.txt` портала разрешает чтение статей.
 - Расширенная главная тема использует 2–3 предложения лида; дайджест — по одному первому предложению на материал. Без LLM.
 - «Разбор»: 2–4 свежие статьи, тексты первых абзацев со страниц. LLM получает только эти источники и обязан писать по-русски, без внешних фактов, приветствий, URL и markdown. Ответ — строгий JSON: заголовок, реплики A/B, номера использованных источников. Валидатор проверяет объём, роли, русский язык, запрещённые вступления, формат и **все числа** (каждое число сценария должно встречаться в источниках). При ошибке — одна повторная попытка, затем разбор пропускается. Пометка «подготовлен с помощью ИИ» есть в плеере, админке и на странице «Музыка и лицензии».
-- LLM-провайдер: по умолчанию **GitHub Models** через встроенный `GITHUB_TOKEN` (`permissions: models: read`), без отдельных ключей. Заменяется переменными `LLM_PROVIDER=gemini|openrouter` и `LLM_MODEL` + секретами `GEMINI_API_KEY` / `OPENROUTER_API_KEY`.
+- LLM-провайдер: по умолчанию **Cloudflare Workers AI** через binding `AI` в Worker (`LLM_PROVIDER=cloudflare`, модель `@cf/meta/llama-3.3-70b-instruct-fp8-fast`) — бесплатные 10 000 Neurons/день, без новых аккаунтов и ключей. GitHub Models был проверен, но закрыт 30.07.2026 (эндпоинт отвечает заглушкой «OK»), поэтому остаётся только как совместимый провайдер. Замена: `LLM_PROVIDER=gemini|openrouter` + `LLM_MODEL` + секреты `GEMINI_API_KEY` / `OPENROUTER_API_KEY`.
 
 ### Редакционная политика
 
@@ -110,7 +110,7 @@ public/                 статика сайта (отдаётся Worker че�
 pipeline/               Python-конвейеры
   news.py               RSS → фильтр → лиды со страниц → TTS → ffmpeg → Worker
   analysis.py           RSS → источники → LLM → проверка → TTS → Worker («Разбор»)
-  llm.py                провайдеры GitHub Models / Gemini / OpenRouter
+  llm.py                провайдеры Workers AI (Cloudflare) / Gemini / OpenRouter / GitHub Models
   music.py              Jamendo ingest → ffmpeg → publish (KV + манифест)
   editorial.py          RSS/HTML, белый список, стоп-слова, лиды, варианты дайджеста
   capsules.py           тексты и метаданные капсул
@@ -134,7 +134,7 @@ scripts/
 
 ```bash
 npm test                                  # 29 Node-тестов Worker
-npm run test:py                           # 115 Python-тестов (без torch: движки замоканы)
+npm run test:py                           # 117 Python-тестов (без torch: движки замоканы)
 node scripts/check_assets.mjs             # fallback-аудио и валидация манифеста
 
 python -m pipeline.news --dry-run         # живой RSS: что прошло фильтр
@@ -149,8 +149,8 @@ python -m pipeline.music ingest --dry-run --limit 5   # кандидаты Jamen
 | `PIPELINE_TOKEN` | Bearer-токен pipeline-эндпоинтов Worker |
 | `WORKER_URL` / `TZ_API_BASE` | адрес Worker; по умолчанию `https://tochka-zvuchit.jam85.workers.dev` |
 | `JAMENDO_CLIENT_ID` | Client ID приложения Jamendo (для `music ingest`) |
-| `LLM_PROVIDER` / `LLM_MODEL` | `github` (по умолчанию), `gemini`, `openrouter`; модель |
-| `GITHUB_TOKEN` / `GEMINI_API_KEY` / `OPENROUTER_API_KEY` | ключ выбранного LLM-провайдера |
+| `LLM_PROVIDER` / `LLM_MODEL` | `cloudflare` (Workers AI, по умолчанию), `gemini`, `openrouter`, `github`; модель |
+| `GEMINI_API_KEY` / `OPENROUTER_API_KEY` / `GITHUB_TOKEN` | ключ выбранного внешнего LLM-провайдера (для `cloudflare` нужен только `PIPELINE_TOKEN`) |
 | `TZ_RSS_URL` | переопределить RSS (по умолчанию `https://tochka.by/articles/rss/`) |
 | `TZ_TTS_ENGINE` | `auto` (по умолчанию), `silero`, `piper` |
 | `TZ_SILERO_VOICE` / `TZ_SILERO_VOICE_A` / `TZ_SILERO_VOICE_B` | голоса Silero (`baya`, `aidar`, `kseniya`, `xenia`, `eugene`) |
@@ -188,10 +188,10 @@ python -X utf8 -m pipeline.music publish
 | Secret | `JAMENDO_CLIENT_ID` | Client ID приложения Jamendo (devportal.jamendo.com) |
 | Secret | `GEMINI_API_KEY` / `OPENROUTER_API_KEY` | необязательно, если меняете LLM-провайдера |
 | Variable | `WORKER_URL` | `https://tochka-zvuchit.jam85.workers.dev` |
-| Variable | `LLM_PROVIDER` / `LLM_MODEL` | необязательно: `github` по умолчанию |
+| Variable | `LLM_PROVIDER` / `LLM_MODEL` | необязательно: по умолчанию `cloudflare` (Workers AI) |
 | Variable | `TZ_RSS_URL` | необязательно: другой RSS |
 
-Встроенный `GITHUB_TOKEN` GitHub Models отдельного секрета не требует — в `analysis.yml` указано `permissions: models: read`.
+Для «Разбора» по умолчанию используется binding `AI` в Worker — новых секретов не нужно, только `PIPELINE_TOKEN`. GitHub Models закрыт 30.07.2026; при желании можно переключиться на Gemini/OpenRouter, добавив ключ.
 
 ### 2. Cloudflare: D1, KV, Worker
 
@@ -272,6 +272,8 @@ curl -I https://tochka-zvuchit.jam85.workers.dev/embed.js
 | POST | `/api/pipeline/music/check` | `PIPELINE_TOKEN` | список id треков в KV |
 | POST | `/api/pipeline/music/upload` | `PIPELINE_TOKEN` | загрузка аудио трека (base64 M4A) в KV |
 | POST | `/api/pipeline/music` | `PIPELINE_TOKEN` | публикация манифеста в D1 + пересборка |
+| POST | `/api/pipeline/article` | `PIPELINE_TOKEN` | загрузка HTML статьи `tochka.by` в обход анти-бот проверки для GitHub Actions |
+| POST | `/api/pipeline/llm` | `PIPELINE_TOKEN` | LLM через Workers AI binding (для «Разбора») |
 | POST | `/api/pipeline/report` | `PIPELINE_TOKEN` | запись события в журнал |
 | GET | `/api/admin/status` | `ADMIN_TOKEN` | состояние эфира, очереди, настройки, события |
 | POST | `/api/admin/start` / `stop` / `rebuild` / `emergency` | `ADMIN_TOKEN` | управление эфиром |
@@ -286,7 +288,7 @@ curl -I https://tochka-zvuchit.jam85.workers.dev/embed.js
 - **Cloudflare KV** — 1 ГБ хранения и 1 000 записей/день. 250 треков AAC 96k ≈ 0,75–0,8 ГБ; вместе с капсулами (7 дней, обычно десятки мегабайт) это близко к лимиту, поэтому библиотека ограничена 280 треками. Аудио в Git не коммитится — только манифест.
 - **Cloudflare D1** — 5 млн чтений и 100 тыс. записей в день; хранение 72 часов сегментов и событий укладывается с запасом.
 - **Jamendo API** — бесплатный Client ID, лимиты запросов; `music ingest` делает ~33 жанровых запроса за запуск. Скачиваются только треки с `audiodownload_allowed=true` и лицензиями CC0/CC BY; атрибуция обязательна и публикуется на `/credits.html`.
-- **GitHub Models** — бесплатные лимиты на запросы к моделям; при исчерпании или сбое «Разбор» пропускается, новости и музыка работают. Для стабильной работы можно переключиться на бесплатный ключ Gemini API или OpenRouter (`LLM_PROVIDER`, `LLM_MODEL`, секрет).
+- **Workers AI** — бесплатные 10 000 Neurons/день; при исчерпании лимита или сбое модели «Разбор» пропускается, новости и музыка работают. GitHub Models закрыт 30.07.2026; для стабильной альтернативы можно задать бесплатный ключ Gemini API или OpenRouter (`LLM_PROVIDER`, `LLM_MODEL`, секрет).
 - **Silero TTS** — лицензия CC BY-NC 4.0 (некоммерческое использование); принята для некоммерческого эфира. При необходимости полностью лицензионно чистого варианта: `TZ_TTS_ENGINE=piper` (голоса CC0), но звучание более синтетическое.
 - **Piper** — бинарник и голоса кэшируются в GitHub Actions; при смене версии/голосов обновите ключ кэша в workflow.
 - **Сбой после ingest** — если капсулы загружены, а `/api/pipeline/rebuild` не ответил, нажмите «Пересобрать сетку» в админке или перезапустите нужный workflow с `force=true`.

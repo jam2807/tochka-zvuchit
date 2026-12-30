@@ -20,6 +20,10 @@
     "GITHUB_REPO": "jam2807/tochka-zvuchit",
     "GITHUB_REF": "main"
   },
+  // Бесплатный Workers AI (10 000 Neurons/день) для «Разбора»: без новых аккаунтов и ключей.
+  "ai": {
+    "binding": "AI"
+  },
   "d1_databases": [
     {
       "binding": "DB",

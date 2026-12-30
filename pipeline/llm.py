@@ -19,15 +19,26 @@ class LlmError(RuntimeError):
 
 
 DEFAULT_MODELS = {
+    "cloudflare": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
     "github": "openai/gpt-4.1-mini",
     "gemini": "gemini-2.0-flash",
     "openrouter": "deepseek/deepseek-chat-v3-0324:free",
 }
 
+PROVIDER_ALIASES = {
+    "workers_ai": "cloudflare",
+    "workers-ai": "cloudflare",
+    "workersai": "cloudflare",
+    "cf": "cloudflare",
+}
+
 
 def provider_name() -> str:
-    value = (config.env("LLM_PROVIDER") or "github").strip().lower()
-    return value if value in DEFAULT_MODELS else "github"
+    # GitHub Models полностью закрыт 30.07.2026, поэтому по умолчанию используется
+    # бесплатный Workers AI (Cloudflare binding); Gemini/OpenRouter — заменой через env.
+    value = (config.env("LLM_PROVIDER") or "cloudflare").strip().lower()
+    value = PROVIDER_ALIASES.get(value, value)
+    return value if value in DEFAULT_MODELS else "cloudflare"
 
 
 def model_name(provider: str | None = None) -> str:
@@ -49,6 +60,20 @@ def _post_json(url: str, payload: dict[str, Any], headers: dict[str, str], *, ti
     if not isinstance(parsed, dict):
         raise LlmError(f"{provider_name()}: неожиданный формат ответа")
     return parsed
+
+
+def _cloudflare_completion(system: str, user: str) -> str:
+    """Workers AI через Worker binding: бесплатно, без новых ключей (нужен PIPELINE_TOKEN)."""
+    if not config.pipeline_token():
+        raise LlmError("Workers AI: не задан PIPELINE_TOKEN для вызова /api/pipeline/llm")
+    try:
+        data = api.worker_llm(system, user, model_name("cloudflare"))
+    except api.ApiError as exc:
+        raise LlmError(f"cloudflare: {str(exc)[:260]}") from None
+    content = data.get("content") if isinstance(data, dict) else None
+    if not isinstance(content, str) or not content.strip():
+        raise LlmError("Workers AI: пустой ответ")
+    return content
 
 
 def _github_completion(system: str, user: str) -> str:
@@ -137,6 +162,8 @@ def _openrouter_completion(system: str, user: str) -> str:
 def complete(system: str, user: str) -> str:
     """Возвращает сырой текстовый ответ выбранного провайдера."""
     provider = provider_name()
+    if provider == "cloudflare":
+        return _cloudflare_completion(system, user)
     if provider == "gemini":
         return _gemini_completion(system, user)
     if provider == "openrouter":
@@ -146,5 +173,11 @@ def complete(system: str, user: str) -> str:
 
 def completion_config() -> dict[str, Any]:
     provider = provider_name()
-    key_present = bool(config.env({"github": "GITHUB_TOKEN", "gemini": "GEMINI_API_KEY", "openrouter": "OPENROUTER_API_KEY"}[provider]))
+    env_name = {
+        "cloudflare": "PIPELINE_TOKEN",
+        "github": "GITHUB_TOKEN",
+        "gemini": "GEMINI_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY",
+    }[provider]
+    key_present = bool(config.env(env_name))
     return {"provider": provider, "model": model_name(provider), "keyPresent": key_present}

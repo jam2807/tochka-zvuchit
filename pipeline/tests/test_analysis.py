@@ -238,10 +238,33 @@ class LlmProviderTests(unittest.TestCase):
             self.assertEqual(llm.provider_name(), "gemini")
             self.assertEqual(llm.model_name(), "gemini-x")
         with mock.patch.dict(os.environ, {"LLM_PROVIDER": "unknown", "LLM_MODEL": ""}, clear=False):
-            self.assertEqual(llm.provider_name(), "github")
-            self.assertIn("gpt", llm.model_name())
+            self.assertEqual(llm.provider_name(), "cloudflare")
+            self.assertIn("llama", llm.model_name())
+        with mock.patch.dict(os.environ, {"LLM_PROVIDER": "workers_ai", "LLM_MODEL": ""}, clear=False):
+            self.assertEqual(llm.provider_name(), "cloudflare")
         cfg = llm.completion_config()
-        self.assertIn(cfg["provider"], ("github", "gemini", "openrouter"))
+        self.assertIn(cfg["provider"], ("cloudflare", "github", "gemini", "openrouter"))
+
+    def test_cloudflare_provider_calls_worker_llm(self):
+        env = {"LLM_PROVIDER": "cloudflare", "LLM_MODEL": "", "PIPELINE_TOKEN": "test-pipe"}
+        captured = {}
+
+        def fake_worker_llm(system, user, model):
+            captured.update(system=system, user=user, model=model)
+            return {"ok": True, "content": "{\"ok\":true}"}
+
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch.object(llm.api, "worker_llm", side_effect=fake_worker_llm):
+            out = llm.complete("sys", "user")
+        self.assertEqual(out, "{\"ok\":true}")
+        self.assertEqual(captured["system"], "sys")
+        self.assertEqual(captured["model"], "@cf/meta/llama-3.3-70b-instruct-fp8-fast")
+
+    def test_cloudflare_provider_requires_pipeline_token(self):
+        env = {"LLM_PROVIDER": "cloudflare", "PIPELINE_TOKEN": ""}
+        with mock.patch.dict(os.environ, env, clear=False):
+            with self.assertRaises(llm.LlmError):
+                llm.complete("sys", "user")
 
     def test_github_provider_uses_bearer_and_endpoint(self):
         env = {"LLM_PROVIDER": "github", "GITHUB_TOKEN": "test-token", "LLM_MODEL": ""}

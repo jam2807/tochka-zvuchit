@@ -40,10 +40,10 @@ jobs:
       PYTHONIOENCODING: utf-8
       PIPELINE_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
       WORKER_URL: ${{ vars.WORKER_URL }}
-      # GitHub Models работает через встроенный GITHUB_TOKEN (permissions: models: read).
-      # Для замены провайдера задайте переменные LLM_PROVIDER (gemini/openrouter) и LLM_MODEL
-      # и соответствующий secret GEMINI_API_KEY / OPENROUTER_API_KEY.
-      LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'github' }}
+      # GitHub Models закрыт 30.07.2026, поэтому по умолчанию — бесплатный Workers AI
+      # через Worker binding (PIPELINE_TOKEN, без новых ключей). Для замены задайте
+      # LLM_PROVIDER=gemini|openrouter|github, LLM_MODEL и ключ GEMINI_API_KEY/OPENROUTER_API_KEY.
+      LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'cloudflare' }}
       LLM_MODEL: ${{ vars.LLM_MODEL || '' }}
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

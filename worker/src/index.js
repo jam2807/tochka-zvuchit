@@ -108,6 +108,11 @@ async function handleRequest(request, env) {
     await requirePipeline(request, env);
     return handlePipelineArticle(request, env);
   }
+  if (path === '/api/pipeline/llm') {
+    if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
+    await requirePipeline(request, env);
+    return handlePipelineLlm(request, env);
+  }
   if (path === '/api/pipeline/music') {
     if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
     await requirePipeline(request, env);
@@ -971,6 +976,46 @@ async function handlePipelineArticle(request, env) {
     bytes: raw.length,
     html,
   });
+}
+
+const DEFAULT_WORKERS_AI_MODEL = '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+
+/** LLM-прокси через бесплатный Workers AI binding (для «Разбора» из GitHub Actions). */
+async function handlePipelineLlm(request, env) {
+  if (!env.AI || typeof env.AI.run !== 'function') {
+    throw new HttpError(503, 'ai_unavailable', 'Binding Workers AI не настроен в Worker');
+  }
+  const body = await readJson(request, 256 * 1024);
+  const system = cleanString(body.system, 12000);
+  const user = cleanString(body.user, 32000);
+  if (!user) throw new HttpError(400, 'invalid_request', 'Нужно поле user');
+  const model = cleanString(body.model, 120) || DEFAULT_WORKERS_AI_MODEL;
+  let result;
+  try {
+    result = await env.AI.run(model, {
+      messages: [
+        ...(system ? [{ role: 'system', content: system }] : []),
+        { role: 'user', content: user },
+      ],
+      temperature: 0.35,
+      max_tokens: 1400,
+    });
+  } catch (err) {
+    console.error('workers ai failed', err && err.message ? err.message : err);
+    return errorJson(502, 'llm_upstream_error', `Workers AI: ${String(err?.message || err).slice(0, 200)}`);
+  }
+  let content = '';
+  if (typeof result === 'string') content = result;
+  else if (result && typeof result.response === 'string') content = result.response;
+  else if (result && result.choices && result.choices[0] && result.choices[0].message) {
+    content = String(result.choices[0].message.content || '');
+  } else if (result && result.result && typeof result.result.response === 'string') {
+    content = result.result.response;
+  }
+  if (!content.trim()) {
+    return errorJson(502, 'llm_empty', 'Workers AI вернул пустой ответ');
+  }
+  return json({ ok: true, content: content.trim(), model });
 }
 
 async function handlePipelineRebuild(request, env) {

@@ -194,6 +194,14 @@ def worker_article(url: str) -> dict[str, Any]:
     return pipeline_call("/api/pipeline/article", {"url": str(url)}, timeout=70.0, attempts=2)
 
 
+def worker_llm(system: str, user: str, model: str = "") -> dict[str, Any]:
+    """LLM через Worker (Workers AI binding): используется при LLM_PROVIDER=cloudflare."""
+    payload: dict[str, Any] = {"system": str(system), "user": str(user)}
+    if model:
+        payload["model"] = str(model)
+    return pipeline_call("/api/pipeline/llm", payload, timeout=120.0, attempts=2)
+
+
 def music(manifest: dict[str, Any]) -> dict[str, Any]:
     """Публикует музыкальный манифест в Worker (после загрузки аудио в KV)."""
     return pipeline_call("/api/pipeline/music", {"manifest": manifest}, timeout=90.0)
