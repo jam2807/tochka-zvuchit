@@ -917,3 +917,45 @@ test('analysis capsule: ingest does not mark sources seen, admin settings switch
   assert.ok(credits.json.licenses.speech.includes('Silero'));
   assert.ok(credits.json.licenses.analysis.includes('ИИ'));
 });
+
+test('pipeline article proxy respects allowlist and llm proxy requires AI binding', async () => {
+  const env = createEnv();
+  assert.equal(
+    (await call(env, '/api/pipeline/article', { method: 'POST', body: { url: 'https://tochka.by/articles/economics/x/' } })).res.status,
+    401,
+  );
+  const auth = { method: 'POST', token: env.PIPELINE_TOKEN };
+  // Only tochka.by/articles/... over https is allowed (no arbitrary SSRF targets).
+  for (const url of ['https://example.com/articles/x/', 'http://tochka.by/articles/x/', 'https://tochka.by/search/?q=1', 'not-a-url']) {
+    const bad = await call(env, '/api/pipeline/article', { ...auth, body: { url } });
+    assert.equal(bad.res.status, 400, url);
+  }
+  await withFetch(async (url) => {
+    assert.equal(url, 'https://tochka.by/articles/economics/x/');
+    return new Response('<html><body><p>Текст статьи</p></body></html>', { status: 200, headers: { 'Content-Type': 'text/html' } });
+  }, async () => {
+    const good = await call(env, '/api/pipeline/article', { ...auth, body: { url: 'https://tochka.by/articles/economics/x/' } });
+    assert.equal(good.res.status, 200);
+    assert.equal(good.json.ok, true);
+    assert.ok(good.json.html.includes('Текст статьи'));
+    assert.ok(good.json.bytes > 20);
+  });
+  // Without AI binding the LLM proxy fails cleanly with 503.
+  const noAi = await call(env, '/api/pipeline/llm', { ...auth, body: { system: 's', user: 'u' } });
+  assert.equal(noAi.res.status, 503);
+  assert.equal(noAi.json.error, 'ai_unavailable');
+  // With a mock AI binding it returns the generated content.
+  const env2 = createEnv({
+    AI: {
+      async run(model, payload) {
+        assert.equal(model, '@cf/meta/llama-3.3-70b-instruct-fp8-fast');
+        assert.equal(payload.messages[0].role, 'system');
+        return { response: '{"title":"ok"}' };
+      },
+    },
+  });
+  const llm = await call(env2, '/api/pipeline/llm', { ...auth, body: { system: 's', user: 'u' } });
+  assert.equal(llm.res.status, 200);
+  assert.equal(llm.json.content, '{"title":"ok"}');
+  assert.equal(llm.json.model, '@cf/meta/llama-3.3-70b-instruct-fp8-fast');
+});
