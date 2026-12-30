@@ -133,7 +133,7 @@ scripts/
 Нужны Node.js 24+ (из-за `node:sqlite` в тестах Worker), Python 3.10+ (проверено на 3.12/3.14), `ffmpeg` и `ffprobe` в `PATH`.
 
 ```bash
-npm test                                  # 29 Node-тестов Worker
+npm test                                  # 30 Node-тестов Worker
 npm run test:py                           # 117 Python-тестов (без torch: движки замоканы)
 node scripts/check_assets.mjs             # fallback-аудио и валидация манифеста
 

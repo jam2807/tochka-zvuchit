@@ -322,13 +322,45 @@ def discover_candidates(client_id: str, *, per_tag_limit: int = 100) -> dict[str
 def _download_candidate(cand: dict, *, raw_dir: Path) -> Path:
     raw_path = raw_dir / f"{cand['id']}.mp3"
     raw_path.parent.mkdir(parents=True, exist_ok=True)
-    data = api.http_get_bytes(cand["downloadUrl"], timeout=180.0, attempts=3)
+    data = api.http_get_bytes(cand["downloadUrl"], timeout=90.0, attempts=3)
     if len(data) < MIN_DOWNLOAD_BYTES:
         raise RuntimeError(f"слишком маленький аудиофайл ({len(data)} байт)")
     tmp = raw_path.with_name(raw_path.name + ".part")
     tmp.write_bytes(data)
     os.replace(tmp, raw_path)
     return raw_path
+
+
+def _process_candidate(cand: dict, *, music_dir: Path, raw_dir: Path) -> tuple[dict | None, dict | None]:
+    """Скачивает, транскодирует и проверяет один трек. Возвращает (entry, failure)."""
+    out_path = music_dir / f"{cand['id']}.m4a"
+    raw_path: Path | None = None
+    try:
+        _log(f"  [{cand['daypart']}] {cand['artist']} — {cand['title']} ({cand['duration']} с, {cand['license']})")
+        raw_path = _download_candidate(cand, raw_dir=raw_dir)
+        audio.transcode_music(raw_path, out_path, target_lufs=-16.0, target_tp=-1.5)
+        qa = audio.qa_music(out_path, min_duration=MIN_DURATION - 8, max_duration=MAX_DURATION + 8, target_lufs=-16.0)
+        entry = _track_entry(cand, qa, _utc_now_iso())
+        _log(f"    готово: {entry['id']} ({entry['duration']:.1f} с, {qa.get('lufs')} LUFS, {out_path.stat().st_size} байт)")
+        return entry, None
+    except Exception as exc:  # noqa: BLE001 — один трек не валит весь батч
+        reason = f"{type(exc).__name__}: {str(exc)[:260]}"
+        _log_err(f"    пропуск {cand['id']}: {reason}")
+        try:
+            if out_path.exists():
+                out_path.unlink()
+        except OSError:
+            pass
+        cand_id = cand["id"]
+        title = cand["title"]
+        artist = cand["artist"]
+        return None, {"id": cand_id, "title": title, "artist": artist, "error": reason}
+    finally:
+        if raw_path is not None:
+            try:
+                raw_path.unlink()
+            except OSError:
+                pass
 
 
 def _track_entry(cand: dict, qa: dict, added_at: str) -> dict:
@@ -451,11 +483,11 @@ def cmd_ingest(args: argparse.Namespace) -> int:
     raw_dir = config.cache_dir() / "music" / "raw"
     music_dir.mkdir(parents=True, exist_ok=True)
 
-    new_entries: list[dict] = []
-    failures: list[dict] = []
-    skipped_artist = 0
+    # Сначала выбираем весь батч (баланс частей суток, лимит на артиста, без дублей),
+    # затем скачиваем/транскодируем параллельно: сеть и ffmpeg не ждут друг друга.
+    selected: list[dict] = []
     guard = 0
-    while len(new_entries) < limit and len(existing) + len(new_entries) < target and guard < limit * 8 + 50:
+    while len(selected) < limit and len(existing) + len(selected) < target and guard < limit * 8 + 50:
         guard += 1
         cand = _pick_next(
             by_daypart,
@@ -469,34 +501,28 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             break
         blocked_ids.add(cand["id"])
         blocked_names.add(f"{cand['artist'].lower()} — {cand['title'].lower()}")
-        out_path = music_dir / f"{cand['id']}.m4a"
-        raw_path: Path | None = None
-        try:
-            _log(f"  [{cand['daypart']}] {cand['artist']} — {cand['title']} ({cand['duration']} с, {cand['license']})")
-            raw_path = _download_candidate(cand, raw_dir=raw_dir)
-            audio.transcode_music(raw_path, out_path, target_lufs=-16.0, target_tp=-1.5)
-            qa = audio.qa_music(out_path, min_duration=MIN_DURATION - 8, max_duration=MAX_DURATION + 8, target_lufs=-16.0)
-            entry = _track_entry(cand, qa, _utc_now_iso())
+        selected.append(cand)
+        # Оптимистично учитываем квоты для следующих выборов; итог пересчитывается по факту.
+        daypart_counts[cand["daypart"]] = daypart_counts.get(cand["daypart"], 0) + 1
+        key = cand["artist"].lower()
+        artist_counts[key] = artist_counts.get(key, 0) + 1
+
+    new_entries: list[dict] = []
+    failures: list[dict] = []
+    workers = max(1, min(6, int(args.workers)))
+    _log(f"Выбрано к обработке: {len(selected)} трек(ов); параллельных обработчиков: {workers}")
+    if workers == 1 or len(selected) <= 1:
+        results = [_process_candidate(c, music_dir=music_dir, raw_dir=raw_dir) for c in selected]
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tzmusic") as pool:
+            results = list(pool.map(lambda c: _process_candidate(c, music_dir=music_dir, raw_dir=raw_dir), selected))
+    for entry, failure in results:
+        if entry is not None:
             new_entries.append(entry)
-            daypart_counts[cand["daypart"]] = daypart_counts.get(cand["daypart"], 0) + 1
-            key = cand["artist"].lower()
-            artist_counts[key] = artist_counts.get(key, 0) + 1
-            _log(f"    готово: {entry['id']} ({entry['duration']:.1f} с, {qa.get('lufs')} LUFS, {out_path.stat().st_size} байт)")
-        except Exception as exc:  # noqa: BLE001 — один трек не валит весь батч
-            reason = f"{type(exc).__name__}: {str(exc)[:260]}"
-            failures.append({"id": cand["id"], "title": cand["title"], "artist": cand["artist"], "error": reason})
-            _log_err(f"    пропуск {cand['id']}: {reason}")
-            try:
-                if out_path.exists():
-                    out_path.unlink()
-            except OSError:
-                pass
-        finally:
-            if raw_path is not None:
-                try:
-                    raw_path.unlink()
-                except OSError:
-                    pass
+        if failure is not None:
+            failures.append(failure)
 
     if new_entries:
         now_iso = _utc_now_iso()
@@ -663,6 +689,7 @@ def build_parser() -> argparse.ArgumentParser:
     ing.add_argument("--limit", type=int, default=DEFAULT_LIMIT, help="сколько треков добавить за запуск")
     ing.add_argument("--target", type=int, default=DEFAULT_TARGET, help="целевой размер библиотеки")
     ing.add_argument("--per-tag-limit", type=int, default=100, help="сколько результатов запрашивать на жанр")
+    ing.add_argument("--workers", type=int, default=3, help="сколько треков скачивать и транскодировать параллельно (1..6)")
     ing.add_argument("--dry-run", action="store_true", help="только показать кандидатов, без скачивания")
     _add_manifest_arg(ing)
     ing.set_defaults(func=cmd_ingest)
