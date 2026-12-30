@@ -220,44 +220,64 @@ def build_capsule_audio(
 
     bed = Path(bed_path) if bed_path else (config.FALLBACK_DIR / "loop.m4a")
     use_bed = bed.is_file()
-    cmd: list[str] = [ffmpeg(), "-y", "-hide_banner", "-loglevel", "error", "-i", str(voice)]
+    base_cmd: list[str] = [ffmpeg(), "-y", "-hide_banner", "-loglevel", "error", "-i", str(voice)]
     if use_bed:
-        cmd += ["-stream_loop", "-1", "-i", str(bed)]
-        fade_out_start = max(0.0, target - 0.8)
-        filter_complex = (
-            voice_chain
-            + ";"
-            + "[1:a]aresample=48000,volume=0.10,"
-            + "afade=t=in:st=0:d=0.6,"
-            + f"afade=t=out:st={fade_out_start:.3f}:d=0.8[bed];"
-            + "[voice][bed]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-            + "alimiter=limit=0.95,loudnorm=I=-16:TP=-1.5:LRA=9,aresample=48000[a]"
-        )
-    else:
-        filter_complex = (
-            voice_chain
-            + ";[voice]alimiter=limit=0.95,loudnorm=I=-16:TP=-1.5:LRA=9,aresample=48000[a]"
-        )
-    cmd += [
-        "-filter_complex",
-        filter_complex,
-        "-map",
-        "[a]",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "64k",
-        "-ar",
-        "48000",
-        "-ac",
-        "1",
-        "-movflags",
-        "+faststart",
-        "-f",
-        "ipod",
-        str(out),
-    ]
-    _run(cmd, timeout=300.0)
+        base_cmd += ["-stream_loop", "-1", "-i", str(bed)]
+
+    def _encode(target_i: float) -> None:
+        if use_bed:
+            fade_out_start = max(0.0, target - 0.8)
+            filter_complex = (
+                voice_chain
+                + ";"
+                + "[1:a]aresample=48000,volume=0.10,"
+                + "afade=t=in:st=0:d=0.6,"
+                + f"afade=t=out:st={fade_out_start:.3f}:d=0.8[bed];"
+                + "[voice][bed]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+                + f"alimiter=limit=0.95,loudnorm=I={target_i}:TP=-1.5:LRA=9,aresample=48000[a]"
+            )
+        else:
+            filter_complex = (
+                voice_chain + f";[voice]alimiter=limit=0.95,loudnorm=I={target_i}:TP=-1.5:LRA=9,aresample=48000[a]"
+            )
+        cmd = base_cmd + [
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "[a]",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "ipod",
+            str(out),
+        ]
+        _run(cmd, timeout=300.0)
+
+    # AAC может поднять истинный пик после limiter/loudnorm, поэтому проверяем
+    # готовый файл и при необходимости перекодируем чуть тише (в пределах QA).
+    target_i = -16.0
+    for attempt in range(3):
+        _encode(target_i)
+        try:
+            enc = loudnorm_measure(out, target_i=-16.0, target_tp=-1.5, target_lra=9.0, timeout=180.0)
+        except AudioError:
+            break
+        tp = enc.get("input_tp", -99.0)
+        if tp <= 0.0 or attempt >= 2:
+            break
+        drop = (tp - 0.0) + 0.3
+        new_target = max(-21.0, target_i - drop)
+        if new_target >= target_i - 0.01:
+            break
+        target_i = new_target
     return probe(out)
 
 
