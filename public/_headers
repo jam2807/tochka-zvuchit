@@ -1,4 +1,4 @@
-# Cloudflare Pages headers for «Точка Звучит»
+# HTTP-заголовки статики для «Точка Звучит» (Workers Static Assets)
 # embed.js can be cached briefly; API responses are never cached.
 /embed.js
   Cache-Control: public, max-age=300, must-revalidate
