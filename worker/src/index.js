@@ -131,7 +131,7 @@ async function handleScheduled(event, env) {
   }
 }
 
-async function handleRequest(request, env) {
+async function handleRequest(request, env, ctx) {
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
   if (method === 'OPTIONS') return preflight();
