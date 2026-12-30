@@ -48,7 +48,34 @@ export default {
       return errorJson(500, 'server_error', 'Внутренняя ошибка сервера');
     }
   },
+  async scheduled(event, env, ctx) {
+    // Cloudflare Cron Trigger: страховка на случай, если cron GitHub Actions задерживается
+    // или не срабатывает. Дублирующие запуски безопасны: конвейеры идемпотентны.
+    ctx.waitUntil(handleScheduled(event, env));
+  },
 };
+
+async function handleScheduled(event, env) {
+  const now = nowSec();
+  const cron = String(event?.cron || '');
+  const date = new Date(now * 1000);
+  const minute = date.getUTCMinutes();
+  const jobs = [];
+  if (cron === '15 1 * * *') {
+    jobs.push(['music.yml', { reason: 'cron-cloudflare' }]);
+  } else {
+    jobs.push(['news.yml', { reason: 'cron-cloudflare' }]);
+    if (minute === 10 || minute === 40) {
+      jobs.push(['analysis.yml', { reason: 'cron-cloudflare' }]);
+    }
+  }
+  for (const [workflow, inputs] of jobs) {
+    const result = await dispatchAndRecord(env.DB, env, workflow, inputs, now);
+    if (!result.ok) {
+      console.error('scheduled dispatch failed', workflow, result.message || result.reason || result.status);
+    }
+  }
+}
 
 async function handleRequest(request, env) {
   const url = new URL(request.url);
