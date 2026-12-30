@@ -83,12 +83,30 @@ def _recent_sets(recent_analysis: list[dict] | None) -> list[frozenset[str]]:
 
 
 def choose_sources(eligible: list[editorial.Article], recent_analysis: list[dict] | None = None, *, size: int = 3) -> list[editorial.Article]:
-    """2–4 свежие статьи; по возможности другой набор, чем в недавних разборах."""
+    """2–4 свежие статьи для разбора.
+
+    Приоритет — 2–3 материала одной рубрики (тогда есть о чём рассуждать по существу);
+    если такой группы нет, берём разнообразные темы. Набор не должен повторять недавние.
+    """
     if len(eligible) < 2:
         return []
     ordered = sorted(eligible, key=lambda a: (a.published_at,), reverse=True)
     want = max(2, min(int(size), len(ordered)))
     recent_sets = _recent_sets(recent_analysis)
+
+    # 1. Пробуем собрать группу из одной рубрики.
+    by_rubric: dict[str, list[editorial.Article]] = {}
+    for art in ordered[:16]:
+        key = art.rubric or "other"
+        by_rubric.setdefault(key, []).append(art)
+    rubric_groups = [g[:want] for g in by_rubric.values() if len(g) >= 2]
+    rubric_groups.sort(key=lambda g: (max(a.published_at for a in g), len(g)), reverse=True)
+    for group in rubric_groups:
+        key = frozenset(a.guid for a in group)
+        if key not in recent_sets:
+            return group
+
+    # 2. Fallback: разнообразные рубрики со сдвигом по свежести.
     fallback: list[editorial.Article] | None = None
     for shift in range(min(len(ordered), 10)):
         rotated = ordered[shift:] + ordered[:shift]
@@ -153,9 +171,11 @@ def build_system_prompt(fmt: str) -> str:
         "1. Пиши только на русском языке, без английских фраз (имена собственные и названия из источников допустимы).\n"
         "2. Опирайся ТОЛЬКО на предоставленные источники. Не добавляй факты, цифры, даты, имена, названия компаний, "
         "прогнозы и причины, которых нет в текстах источников. Внешние знания запрещены.\n"
-        "3. Если источники не содержат оснований для вывода — не выдумывай его; можно прямо сказать, что данных пока мало.\n"
+        "3. Если источники не содержат оснований для вывода — не выдумывай его; можно прямо сказать, что данных пока мало. "
+        "Если источники о разном, не притягивай искусственную связь: коротко переходи к следующей теме.\n"
         "4. Чётко разделяй факт и интерпретацию: факты — как в источнике; предположения помечай словами "
-        "«вероятно», «может означать», «по всей видимости». Не подавай оценку как факт.\n"
+        "«вероятно», «может означать», «по всей видимости». Не подавай оценку как факт и не добавляй оценочных суждений "
+        "вроде «значительная потеря», «важно для экономики», если такой оценки нет в источнике.\n"
         "5. Никаких приветствий, анонсов, слов «здравствуйте», «в эфире», «с вами», «разбор», «вы слушаете». "
         "Сразу начинай с сути. Без ссылок, URL, markdown, списков, скобок с пометками и английских абзацев.\n"
         "6. Числа записывай цифрами так же, как в источниках; не придумывай новых чисел.\n"
