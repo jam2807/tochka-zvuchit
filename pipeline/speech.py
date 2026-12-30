@@ -52,6 +52,7 @@ EDGE_DEFAULT_RATE = "-4%"
 EDGE_DEFAULT_PITCH = "-3Hz"
 EDGE_DEFAULT_VOLUME = "+0%"
 EDGE_ATTEMPTS = 3
+EDGE_ATTEMPT_TIMEOUT = 12.0
 EDGE_RETRY_DELAY = 1.0
 
 # Silero TTS v5_ru (CC BY-NC 4.0) — первый резервный движок; Piper — технический fallback.
@@ -466,7 +467,27 @@ def _edge_candidates(primary: str, *, role: str | None = None) -> list[str]:
     for voice in (primary, stable, configured, *EDGE_VOICES):
         if voice and voice in EDGE_VOICES and voice not in cands:
             cands.append(voice)
-    return cands[:4]
+    # Не больше трёх голосов: основной (с повторами) и два резервных по одной попытке.
+    return cands[:3]
+
+
+def _edge_attempts() -> int:
+    raw = config.env("TZ_EDGE_ATTEMPTS")
+    try:
+        n = int(raw) if raw else EDGE_ATTEMPTS
+    except ValueError:
+        n = EDGE_ATTEMPTS
+    return max(1, min(5, n))
+
+
+def _edge_attempt_timeout(timeout: float) -> float:
+    raw = config.env("TZ_EDGE_TIMEOUT")
+    try:
+        cap = float(raw) if raw else EDGE_ATTEMPT_TIMEOUT
+    except ValueError:
+        cap = EDGE_ATTEMPT_TIMEOUT
+    cap = max(3.0, min(120.0, cap))
+    return max(3.0, min(float(timeout or cap), cap))
 
 
 def _synth_edge_audio(
@@ -592,14 +613,24 @@ def _synth_edge_turn(
     text = prepare_for_edge(text)
     primary = _resolve_edge_voice(explicit_voice, role=role)
     candidates = _edge_candidates(primary, role=role)
+    attempts_primary = _edge_attempts()
+    per_attempt_timeout = _edge_attempt_timeout(timeout)
     errors: list[str] = []
     for ci, voice in enumerate(candidates):
-        attempts = EDGE_ATTEMPTS if ci == 0 else 1
+        attempts = attempts_primary if ci == 0 else 1
         for attempt in range(1, attempts + 1):
             mp3 = work_dir / f"edge_{index:03d}_{ci}_{attempt}.mp3"
             try:
-                _synth_edge_audio(text, voice=voice, out_mp3=mp3, rate=rate, pitch=pitch, volume=volume, timeout=timeout)
-                _mp3_to_wav(mp3, out_wav, timeout=min(120.0, max(30.0, timeout)))
+                _synth_edge_audio(
+                    text,
+                    voice=voice,
+                    out_mp3=mp3,
+                    rate=rate,
+                    pitch=pitch,
+                    volume=volume,
+                    timeout=per_attempt_timeout,
+                )
+                _mp3_to_wav(mp3, out_wav, timeout=min(60.0, max(15.0, per_attempt_timeout * 2)))
                 return voice, ci > 0
             except Exception as exc:  # noqa: BLE001 — пробуем ещё раз / резервный голос
                 errors.append(f"{voice}: {exc}")

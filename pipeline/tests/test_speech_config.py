@@ -357,11 +357,11 @@ class EdgeEngineTests(unittest.TestCase):
             self.assertEqual(speech._resolve_edge_voice("aidar"), "ru-RU-DmitryNeural")
             self.assertEqual(
                 speech._edge_candidates("ru-RU-DmitryNeural", role="A"),
-                ["ru-RU-DmitryNeural", "en-US-AndrewMultilingualNeural", "en-US-AvaMultilingualNeural", "ru-RU-SvetlanaNeural"],
+                ["ru-RU-DmitryNeural", "en-US-AndrewMultilingualNeural", "en-US-AvaMultilingualNeural"],
             )
             self.assertEqual(
                 speech._edge_candidates("en-US-AvaMultilingualNeural", role="B"),
-                ["en-US-AvaMultilingualNeural", "ru-RU-SvetlanaNeural", "ru-RU-DmitryNeural", "en-US-AndrewMultilingualNeural"],
+                ["en-US-AvaMultilingualNeural", "ru-RU-SvetlanaNeural", "ru-RU-DmitryNeural"],
             )
             # Если в лаборатории выбран нестабильный голос, резерв — штатный голос роли.
             self.assertEqual(

@@ -60,6 +60,9 @@ jobs:
       VOICE_B: ${{ inputs.voice_b }}
       RATE: ${{ inputs.rate }}
       PITCH: ${{ inputs.pitch }}
+      # Проба должна быть быстрой: не зависаем на нестабильном голосе, а переходим к резерву.
+      TZ_EDGE_ATTEMPTS: "2"
+      TZ_EDGE_TIMEOUT: "10"
     steps:
       - name: Checkout
         uses: actions/checkout@v4

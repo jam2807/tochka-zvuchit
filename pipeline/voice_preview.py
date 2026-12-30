@@ -196,7 +196,7 @@ def run(env: dict[str, str] | None = None) -> int:
                 edge_pitch=req["pitch"],
                 out_path=voice_wav,
                 work_dir=work,
-                timeout=60.0,
+                timeout=10.0,
                 normalize=False,
             )
         else:
@@ -213,7 +213,7 @@ def run(env: dict[str, str] | None = None) -> int:
                 edge_pitch=req["pitch"],
                 out_path=voice_wav,
                 work_dir=work,
-                timeout=60.0,
+                timeout=10.0,
                 normalize=False,
             )
         m4a = work / "preview.m4a"
