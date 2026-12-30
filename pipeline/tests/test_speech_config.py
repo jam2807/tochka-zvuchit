@@ -355,8 +355,23 @@ class EdgeEngineTests(unittest.TestCase):
             self.assertEqual(speech._resolve_edge_voice(role="B"), "en-US-AvaMultilingualNeural")
             self.assertEqual(speech._resolve_edge_voice("en-US-AvaMultilingualNeural"), "en-US-AvaMultilingualNeural")
             self.assertEqual(speech._resolve_edge_voice("aidar"), "ru-RU-DmitryNeural")
-            self.assertEqual(speech._edge_candidates("ru-RU-DmitryNeural", role="A"), ["ru-RU-DmitryNeural", "en-US-AndrewMultilingualNeural"])
-            self.assertEqual(speech._edge_candidates("en-US-AvaMultilingualNeural", role="B"), ["en-US-AvaMultilingualNeural", "ru-RU-SvetlanaNeural"])
+            self.assertEqual(
+                speech._edge_candidates("ru-RU-DmitryNeural", role="A"),
+                ["ru-RU-DmitryNeural", "en-US-AndrewMultilingualNeural", "en-US-AvaMultilingualNeural", "ru-RU-SvetlanaNeural"],
+            )
+            self.assertEqual(
+                speech._edge_candidates("en-US-AvaMultilingualNeural", role="B"),
+                ["en-US-AvaMultilingualNeural", "ru-RU-SvetlanaNeural", "ru-RU-DmitryNeural", "en-US-AndrewMultilingualNeural"],
+            )
+            # Если в лаборатории выбран нестабильный голос, резерв — штатный голос роли.
+            self.assertEqual(
+                speech._edge_candidates("ru-RU-SvetlanaNeural", role="A")[:2],
+                ["ru-RU-SvetlanaNeural", "ru-RU-DmitryNeural"],
+            )
+            self.assertEqual(
+                speech._edge_candidates("en-US-AndrewMultilingualNeural", role="B")[:2],
+                ["en-US-AndrewMultilingualNeural", "en-US-AvaMultilingualNeural"],
+            )
         with mock.patch.dict(os.environ, {"TZ_EDGE_VOICE_A": "ru-RU-SvetlanaNeural", "TZ_EDGE_VOICE_B": "en-US-AndrewMultilingualNeural", "TZ_EDGE_VOICE": "en-US-AvaMultilingualNeural"}, clear=False):
             self.assertEqual(speech._resolve_edge_voice(role="A"), "ru-RU-SvetlanaNeural")
             self.assertEqual(speech._resolve_edge_voice(role="B"), "en-US-AndrewMultilingualNeural")
@@ -501,6 +516,39 @@ class EdgeEngineTests(unittest.TestCase):
             self.assertTrue(used_fallback)
             self.assertEqual(calls, ["ru-RU-DmitryNeural"] * speech.EDGE_ATTEMPTS + ["en-US-AndrewMultilingualNeural"])
             self.assertEqual(sleeper.call_count, speech.EDGE_ATTEMPTS - 1)
+
+    def test_edge_turn_unstable_primary_falls_back_to_stable_role_voice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            calls = []
+
+            def fake_audio(text, *, voice, out_mp3, rate, pitch, volume, timeout):
+                calls.append(voice)
+                if voice in ("ru-RU-SvetlanaNeural", "en-US-AndrewMultilingualNeural"):
+                    raise speech.SpeechError("ConnectionClosedBeforeAudio")
+                out_mp3.write_bytes(b"mp3")
+
+            def fake_convert(src, dst, *, timeout=120.0):
+                _write_tone(dst)
+
+            with mock.patch.object(speech, "_synth_edge_audio", side_effect=fake_audio), \
+                 mock.patch.object(speech, "_mp3_to_wav", side_effect=fake_convert), \
+                 mock.patch.object(speech.time, "sleep"):
+                voice, used_fallback = speech._synth_edge_turn(
+                    "Текст реплики.",
+                    role="A",
+                    explicit_voice="ru-RU-SvetlanaNeural",
+                    out_wav=td / "turn.wav",
+                    work_dir=td,
+                    index=0,
+                    rate="-4%",
+                    pitch="-3Hz",
+                    volume="+0%",
+                    timeout=10.0,
+                )
+            self.assertEqual(voice, "ru-RU-DmitryNeural")
+            self.assertTrue(used_fallback)
+            self.assertEqual(calls, ["ru-RU-SvetlanaNeural"] * speech.EDGE_ATTEMPTS + ["ru-RU-DmitryNeural"])
 
     def test_edge_turn_recovers_on_retry_without_marking_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:

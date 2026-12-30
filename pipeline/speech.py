@@ -445,20 +445,28 @@ def _resolve_edge_voice(explicit: str | None = None, *, role: str | None = None)
 
 
 def _edge_candidates(primary: str, *, role: str | None = None) -> list[str]:
-    cands = [primary]
+    """Порядок голосов для повторов: основной → штатный голос роли → резерв → остальные.
+
+    Штатные голоса (Dmitry для A/монолога, Ava для B) сейчас наиболее стабильны,
+    поэтому при сбое экзотического выбора в лаборатории аудио всё равно получится.
+    """
     if role:
         role = role.upper()
+        stable = EDGE_DIALOGUE_VOICES.get(role, EDGE_DEFAULT_VOICE)
         env_key = "TZ_EDGE_FALLBACK_VOICE_A" if role == "A" else "TZ_EDGE_FALLBACK_VOICE_B"
-        fallback = _allowed_edge_voice(config.env(env_key)) or EDGE_DIALOGUE_FALLBACKS.get(role, EDGE_FALLBACK_VOICE)
+        configured = _allowed_edge_voice(config.env(env_key)) or EDGE_DIALOGUE_FALLBACKS.get(role, EDGE_FALLBACK_VOICE)
     else:
-        fallback = (
+        stable = EDGE_DEFAULT_VOICE
+        configured = (
             _allowed_edge_voice(config.env("TZ_EDGE_VOICE_FALLBACK"))
             or EDGE_FALLBACK_VOICE_NAMES.get(primary)
             or EDGE_FALLBACK_VOICE
         )
-    if fallback and fallback not in cands:
-        cands.append(fallback)
-    return cands
+    cands: list[str] = []
+    for voice in (primary, stable, configured, *EDGE_VOICES):
+        if voice and voice in EDGE_VOICES and voice not in cands:
+            cands.append(voice)
+    return cands[:4]
 
 
 def _synth_edge_audio(
