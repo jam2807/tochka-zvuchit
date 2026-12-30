@@ -189,6 +189,11 @@ def ingest(capsules: list[dict[str, Any]]) -> dict[str, Any]:
     return pipeline_call("/api/pipeline/ingest", {"capsules": capsules}, timeout=150.0)
 
 
+def worker_article(url: str) -> dict[str, Any]:
+    """Загружает HTML статьи tochka.by через Worker (обход анти-бот проверки для IP дата-центров)."""
+    return pipeline_call("/api/pipeline/article", {"url": str(url)}, timeout=70.0, attempts=2)
+
+
 def music(manifest: dict[str, Any]) -> dict[str, Any]:
     """Публикует музыкальный манифест в Worker (после загрузки аудио в KV)."""
     return pipeline_call("/api/pipeline/music", {"manifest": manifest}, timeout=90.0)

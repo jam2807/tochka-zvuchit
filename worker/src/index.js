@@ -103,6 +103,11 @@ async function handleRequest(request, env) {
     }
     return handlePipelineRebuild(request, env);
   }
+  if (path === '/api/pipeline/article') {
+    if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
+    await requirePipeline(request, env);
+    return handlePipelineArticle(request, env);
+  }
   if (path === '/api/pipeline/music') {
     if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
     await requirePipeline(request, env);
@@ -923,6 +928,49 @@ async function handlePipelineIngest(request, env) {
   );
 
   return json({ ok: true, stored });
+}
+
+/**
+ * Server-side fetch of a tochka.by article page for pipelines running on GitHub
+ * runners (tochka.by answers datacenter IPs with an anti-bot "Verification" page).
+ * Strict allowlist: only https://tochka.by/articles/... ; requires PIPELINE_TOKEN.
+ */
+async function handlePipelineArticle(request, env) {
+  const body = await readJson(request, 16 * 1024);
+  let target;
+  try {
+    target = new URL(String(body.url || '').trim());
+  } catch {
+    throw new HttpError(400, 'invalid_url', 'Некорректный URL статьи');
+  }
+  if (target.protocol !== 'https:' || target.hostname.toLowerCase() !== 'tochka.by' || !target.pathname.startsWith('/articles/')) {
+    throw new HttpError(400, 'invalid_url', 'Разрешены только https://tochka.by/articles/...');
+  }
+  let res;
+  try {
+    res = await fetch(target.toString(), {
+      method: 'GET',
+      headers: {
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.5',
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      },
+      cf: { cacheTtl: 300, cacheEverything: true },
+      signal: AbortSignal.timeout(20000),
+    });
+  } catch (err) {
+    return errorJson(502, 'upstream_error', `Не удалось загрузить статью: ${String(err?.message || err).slice(0, 160)}`);
+  }
+  const raw = await res.text();
+  const html = raw.slice(0, 700000);
+  return json({
+    ok: res.ok,
+    status: res.status,
+    url: target.toString(),
+    bytes: raw.length,
+    html,
+  });
 }
 
 async function handlePipelineRebuild(request, env) {

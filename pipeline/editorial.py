@@ -557,34 +557,61 @@ def extract_lead_from_html(page_html: str) -> str:
     return meta_text[:900]
 
 
-def fetch_article_lead(link: str, *, timeout: float = 20.0) -> str:
-    """Загружает страницу статьи tochka.by и возвращает её полный лид."""
+def _load_article_page(link: str, *, timeout: float = 20.0) -> str:
+    """HTML статьи: напрямую, а при анти-бот заглушке — через Worker (другой IP).
+
+    GitHub Actions и другие дата-центры получают от tochka.by страницу «Verification»;
+    Worker на edge Cloudflare обычно отдаёт обычную статью.
+    """
     import sys
 
     from . import api
 
     if not link or not str(link).startswith("https://tochka.by/articles/"):
         return ""
+    direct_page = ""
+    direct_error = ""
     try:
         _, raw, _ = api.http_request(
             link,
             method="GET",
             timeout=timeout,
             attempts=2,
-            headers={"Accept": "text/html,application/xhtml+xml", "Accept-Language": "ru-RU,ru;q=0.9"},
+            headers={
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.5",
+            },
         )
+        direct_page = raw.decode("utf-8", errors="replace")
     except Exception as exc:  # noqa: BLE001
-        print(f"[editorial] страница {link[:100]} недоступна: {str(exc)[:180]}", file=sys.stderr, flush=True)
-        return ""
+        direct_error = str(exc)[:160]
+    if direct_page and len(extract_lead_from_html(direct_page)) >= 40:
+        return direct_page
+    # Прямая загрузка не дала текста (404, 403, «Verification» и т.п.) — пробуем Worker.
     try:
-        page = raw.decode("utf-8", errors="replace")
-    except Exception:
+        resp = api.worker_article(link)
+        html = str(resp.get("html") or "") if isinstance(resp, dict) else ""
+        if html and len(extract_lead_from_html(html)) >= 40:
+            return html
+        direct_error = direct_error or "Worker получил страницу без текста статьи"
+    except Exception as exc:  # noqa: BLE001
+        direct_error = (direct_error + "; " if direct_error else "") + "worker: " + str(exc)[:140]
+    head = _clean_page_fragment(re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", direct_page))[:140] if direct_page else ""
+    print(
+        f"[editorial] страница {link[:90]} недоступна: {direct_error or 'пустой ответ'}"
+        + (f"; начало: {head}" if head else ""),
+        file=sys.stderr,
+        flush=True,
+    )
+    return ""
+
+
+def fetch_article_lead(link: str, *, timeout: float = 20.0) -> str:
+    """Загружает страницу статьи tochka.by и возвращает её полный лид."""
+    page = _load_article_page(link, timeout=timeout)
+    if not page:
         return ""
-    text = extract_lead_from_html(page)
-    if not text:
-        head = _clean_page_fragment(re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", page))[:180]
-        print(f"[editorial] страница {link[:90]}: {len(raw)} байт, лид не извлечён; начало: {head}", file=sys.stderr, flush=True)
-    return text
+    return extract_lead_from_html(page)
 
 
 def extract_context_from_html(page_html: str, *, max_chars: int = 2600) -> str:
@@ -614,33 +641,10 @@ def extract_context_from_html(page_html: str, *, max_chars: int = 2600) -> str:
 
 def fetch_article_context(link: str, *, timeout: float = 20.0, max_chars: int = 2600) -> str:
     """Загружает страницу статьи и возвращает первые абзацы для анализа."""
-    import sys
-
-    from . import api
-
-    if not link or not str(link).startswith("https://tochka.by/articles/"):
+    page = _load_article_page(link, timeout=timeout)
+    if not page:
         return ""
-    try:
-        _, raw, _ = api.http_request(
-            link,
-            method="GET",
-            timeout=timeout,
-            attempts=2,
-            headers={"Accept": "text/html,application/xhtml+xml", "Accept-Language": "ru-RU,ru;q=0.9"},
-        )
-    except Exception as exc:  # noqa: BLE001
-        print(f"[editorial] страница {link[:100]} недоступна: {str(exc)[:180]}", file=sys.stderr, flush=True)
-        return ""
-    page = raw.decode("utf-8", errors="replace")
-    text = extract_context_from_html(page, max_chars=max_chars)
-    if len(text) < 100:
-        head = _clean_page_fragment(re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", page))[:180]
-        print(
-            f"[editorial] страница {link[:90]}: {len(raw)} байт, текста {len(text)} зн.; начало: {head}",
-            file=sys.stderr,
-            flush=True,
-        )
-    return text
+    return extract_context_from_html(page, max_chars=max_chars)
 
 
 def enrich_article_with_site(article: Article, *, cache: dict[str, str] | None = None) -> Article:
