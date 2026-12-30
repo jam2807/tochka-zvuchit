@@ -1,0 +1,122 @@
+name: Analysis pipeline (Разбор)
+
+on:
+  schedule:
+    # Каждые 30 минут: при частоте «1 раз в час» cooldown пропускает лишний запуск,
+    # при частоте «2 раза в час» успевает подготовить разбор к :20 и :50.
+    - cron: "10,40 * * * *"
+  workflow_dispatch:
+    inputs:
+      reason:
+        description: "Причина запуска (schedule, admin-settings, manual)"
+        required: false
+        default: "manual"
+        type: string
+      force:
+        description: "Собрать разбор даже при выключенной частоте/cooldown"
+        required: false
+        default: false
+        type: boolean
+      format:
+        description: "Переопределить формат: dialogue или monologue (пусто = из настроек)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+  models: read
+
+concurrency:
+  group: analysis-pipeline
+  cancel-in-progress: false
+
+jobs:
+  analysis:
+    name: Разбор → LLM → Silero → Worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      PYTHONIOENCODING: utf-8
+      PIPELINE_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+      WORKER_URL: ${{ vars.WORKER_URL }}
+      # GitHub Models работает через встроенный GITHUB_TOKEN (permissions: models: read).
+      # Для замены провайдера задайте переменные LLM_PROVIDER (gemini/openrouter) и LLM_MODEL
+      # и соответствующий secret GEMINI_API_KEY / OPENROUTER_API_KEY.
+      LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'github' }}
+      LLM_MODEL: ${{ vars.LLM_MODEL || '' }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      TZ_RSS_URL: ${{ vars.TZ_RSS_URL || 'https://tochka.by/articles/rss/' }}
+      INPUT_FORCE: ${{ inputs.force }}
+      INPUT_FORMAT: ${{ inputs.format }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check required configuration
+        shell: bash
+        run: |
+          missing=0
+          if [ -z "${PIPELINE_TOKEN:-}" ]; then
+            echo "::error::Не задан secret PIPELINE_TOKEN"
+            missing=1
+          fi
+          if [ -z "${WORKER_URL:-}" ]; then
+            echo "::error::Не задана variable WORKER_URL"
+            missing=1
+          fi
+          exit $missing
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pipeline/requirements-news.txt
+
+      - name: Ensure ffmpeg
+        shell: bash
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+
+      - name: Cache TTS models
+        uses: actions/cache@v4
+        with:
+          path: |
+            .pipeline-cache/piper-linux
+            .pipeline-cache/voices
+            ~/.cache/torch
+            ~/.cache/silero
+          key: tz-tts-${{ runner.os }}-silero-v5ru-piper-v2
+
+      - name: Install CPU PyTorch
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install Python dependencies
+        shell: bash
+        run: python -m pip install -r pipeline/requirements-news.txt
+
+      - name: Run analysis pipeline
+        shell: bash
+        run: |
+          args=()
+          if [ "${INPUT_FORCE:-}" = "true" ]; then
+            args+=(--force)
+          fi
+          if [ -n "${INPUT_FORMAT:-}" ]; then
+            if [ "${INPUT_FORMAT}" != "dialogue" ] && [ "${INPUT_FORMAT}" != "monologue" ]; then
+              echo "format должен быть dialogue или monologue" >&2
+              exit 2
+            fi
+            args+=(--format "${INPUT_FORMAT}")
+          fi
+          python -X utf8 -m pipeline.analysis "${args[@]}"

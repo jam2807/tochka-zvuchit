@@ -31,7 +31,7 @@ import {
 } from './store.js';
 import { manifestSummary, normalizeManifest } from './manifest.js';
 import { extractSpeech, parsePayload } from './schedule.js';
-import { DAYPARTS, SEGMENT_SEC, slotLabel } from './time.js';
+import { DAYPARTS, SEGMENT_SEC, analysisSlotsFor, slotLabel } from './time.js';
 
 const VERSION = '1.0.0';
 const SEGMENT_LIMIT_INGEST = 6;
@@ -79,6 +79,10 @@ async function handleRequest(request, env) {
   if (path.startsWith('/api/audio/capsule/') || path.startsWith('/api/audio/music/')) {
     if (method !== 'GET' && method !== 'HEAD') return methodNotAllowed('GET, HEAD, OPTIONS');
     return handleKvAudio(request, env, path);
+  }
+
+  if (path === '/api/credits' && method === 'GET') {
+    return handleCredits(env);
   }
 
   // ---------- Pipeline API ----------
@@ -145,6 +149,11 @@ async function handleRequest(request, env) {
     if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
     await requireAdmin(request, env);
     return handleAdminEmergency(request, env);
+  }
+  if (path === '/api/admin/analysis') {
+    if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
+    await requireAdmin(request, env);
+    return handleAdminAnalysisSettings(request, env);
   }
 
   return errorJson(404, 'not_found', 'Маршрут не найден');
@@ -236,6 +245,31 @@ async function handleKvAudio(request, env, path) {
   return new Response(isHead ? null : bytes, {
     status: 200,
     headers: { ...baseHeaders, 'Content-Length': String(size) },
+  });
+}
+
+async function handleCredits(env) {
+  const settings = await getSettings(env.DB);
+  const manifest = await getManifest(env.DB, env, settings);
+  return json({
+    ok: true,
+    station: STATION.name,
+    updatedAt: manifest.updatedAt || null,
+    licenses: {
+      music: 'Только CC0 и CC BY (атрибуция указана у каждого трека)',
+      speech: 'Озвучка новостей: Silero TTS v5 (CC BY-NC 4.0), резервный движок Piper (CC0/CC BY голоса)',
+      analysis: 'Разборы подготовлены с помощью ИИ по материалам портала tochka.by; ссылки на источники указаны в плеере и админке',
+    },
+    tracks: manifest.tracks.map((t) => ({
+      id: t.id,
+      title: t.title,
+      artist: t.artist || '',
+      source: t.source || 'Jamendo',
+      sourceUrl: t.sourceUrl || null,
+      license: t.license || '',
+      licenseUrl: t.licenseUrl || null,
+      daypart: t.daypart || 'day',
+    })),
   });
 }
 
@@ -425,6 +459,65 @@ async function handleAdminEmergency(request, env) {
   return json({ ok: true, enabled: wasEnabled, mode: 'live', rebuild, dispatch });
 }
 
+async function handleAdminAnalysisSettings(request, env) {
+  const db = env.DB;
+  const body = await readJson(request, 16 * 1024);
+  const now = nowSec();
+  const settings = await getSettings(db);
+  const entries = [];
+  if (body.frequency !== undefined) {
+    const frequency = String(body.frequency);
+    if (!['hourly', 'twice', 'off'].includes(frequency)) {
+      throw new HttpError(400, 'invalid_request', 'frequency должен быть hourly, twice или off');
+    }
+    entries.push(['analysis_frequency', frequency]);
+  }
+  if (body.format !== undefined) {
+    const format = String(body.format);
+    if (!['dialogue', 'monologue'].includes(format)) {
+      throw new HttpError(400, 'invalid_request', 'format должен быть dialogue или monologue');
+    }
+    entries.push(['analysis_format', format]);
+  }
+  if (!entries.length) throw new HttpError(400, 'invalid_request', 'Передайте frequency и/или format');
+  await setSettings(db, entries, now);
+  const updated = { ...settings, ...Object.fromEntries(entries) };
+  await logEvent(
+    db,
+    {
+      source: 'admin',
+      level: 'info',
+      message: `Настройки разбора: формат ${updated.analysis_format || 'dialogue'}, частота ${updated.analysis_frequency || 'hourly'}`,
+      data: {
+        format: updated.analysis_format || 'dialogue',
+        frequency: updated.analysis_frequency || 'hourly',
+        slots: analysisSlotsFor(updated),
+      },
+    },
+    now,
+  );
+  let rebuild = null;
+  try {
+    rebuild = await rebuildSchedule(db, env, { now, source: 'admin-analysis-settings' });
+  } catch (err) {
+    rebuild = { error: String(err?.message || err).slice(0, 240) };
+  }
+  let dispatch = null;
+  if (body.dispatch !== false && (updated.analysis_frequency || 'hourly') !== 'off') {
+    dispatch = await dispatchAndRecord(db, env, 'analysis.yml', { reason: 'admin-settings' }, now);
+  }
+  return json({
+    ok: true,
+    analysis: {
+      format: updated.analysis_format || 'dialogue',
+      frequency: updated.analysis_frequency || 'hourly',
+      slots: analysisSlotsFor(updated),
+    },
+    rebuild,
+    dispatch,
+  });
+}
+
 function summaryOfSegmentRow(row) {
   const payload = parsePayload(row.payload) || {};
   const items = Array.isArray(payload.items) ? payload.items : [];
@@ -465,8 +558,8 @@ async function handleAdminStatus(request, env) {
 
   const recentRes = await db
     .prepare(
-      `SELECT id, kind, title, rubric, voice, duration, link, sources, created_at, published_at
-       FROM capsules WHERE active = 1 ORDER BY created_at DESC LIMIT 12`,
+      `SELECT id, kind, title, text, rubric, voice, duration, link, sources, created_at, published_at
+       FROM capsules WHERE active = 1 ORDER BY created_at DESC LIMIT 16`,
     )
     .all();
   const recentCapsules = (recentRes.results || []).map((c) => {
@@ -485,6 +578,8 @@ async function handleAdminStatus(request, env) {
       duration: Number(c.duration),
       link: c.link || null,
       sourcesCount: Array.isArray(sources) ? sources.length : 0,
+      sources: Array.isArray(sources) ? sources : [],
+      text: c.kind === 'analysis' ? String(c.text || '').slice(0, 4000) : undefined,
       createdAt: Number(c.created_at),
       publishedAt: c.published_at ? Number(c.published_at) : null,
     };
@@ -495,6 +590,7 @@ async function handleAdminStatus(request, env) {
       `SELECT
          SUM(CASE WHEN kind = 'digest' THEN 1 ELSE 0 END) AS digests,
          SUM(CASE WHEN kind = 'main' THEN 1 ELSE 0 END) AS mains,
+         SUM(CASE WHEN kind = 'analysis' THEN 1 ELSE 0 END) AS analyses,
          COUNT(*) AS total
        FROM capsules WHERE active = 1`,
     )
@@ -551,12 +647,18 @@ async function handleAdminStatus(request, env) {
       enabled: settings.enabled === '1',
       mode: settings.mode === 'emergency' ? 'emergency' : 'live',
       startedAt: settings.started_at ? Number(settings.started_at) : null,
+      analysis: {
+        format: settings.analysis_format === 'monologue' ? 'monologue' : 'dialogue',
+        frequency: ['hourly', 'twice', 'off'].includes(settings.analysis_frequency) ? settings.analysis_frequency : 'hourly',
+        slots: analysisSlotsFor(settings),
+      },
     },
     state: { ...state, currentItemId, currentItemIndex },
     queues: {
       capsules: {
         digest: Number(countsRes?.digests || 0),
         main: Number(countsRes?.mains || 0),
+        analysis: Number(countsRes?.analyses || 0),
         total: Number(countsRes?.total || 0),
         seenCount: Number(seenRow?.n || 0),
         recent: recentCapsules,
@@ -604,27 +706,50 @@ async function handlePipelineCheck(request, env) {
   const recentRes = await db
     .prepare(
       `SELECT id, kind, title, sources, created_at
-       FROM capsules WHERE active = 1 ORDER BY created_at DESC LIMIT 12`,
+       FROM capsules WHERE active = 1 ORDER BY created_at DESC LIMIT 40`,
     )
     .all();
   const recent = (recentRes.results || []).map((row) => {
     let guids = [];
+    let sources = [];
     try {
       const parsed = JSON.parse(row.sources || '[]');
-      if (Array.isArray(parsed)) guids = parsed.map((s) => (s && s.guid ? String(s.guid) : '')).filter(Boolean);
+      if (Array.isArray(parsed)) {
+        sources = parsed
+          .filter((s) => s && typeof s === 'object')
+          .map((s) => ({ guid: s.guid ? String(s.guid) : '', title: s.title ? String(s.title) : '', link: s.link || null }));
+        guids = sources.map((s) => s.guid).filter(Boolean);
+      }
     } catch {
       guids = [];
+      sources = [];
     }
     return {
       id: row.id,
       kind: row.kind,
       title: row.title,
       sourceGuids: guids,
+      sources,
       createdAt: Number(row.created_at),
     };
   });
-
-  return json({ ok: true, new: guids.filter((g) => !seen.has(g)), seenCount: seen.size, recent });
+  const settings = await getSettings(db);
+  return json({
+    ok: true,
+    new: guids.filter((g) => !seen.has(g)),
+    seenCount: seen.size,
+    recent,
+    recentAnalysis: recent.filter((c) => c.kind === 'analysis').slice(0, 16),
+    config: {
+      analysis: {
+        format: settings.analysis_format === 'monologue' ? 'monologue' : 'dialogue',
+        frequency: ['hourly', 'twice', 'off'].includes(settings.analysis_frequency)
+          ? settings.analysis_frequency
+          : 'hourly',
+        slots: analysisSlotsFor(settings),
+      },
+    },
+  });
 }
 
 function cleanString(value, maxLen) {
@@ -699,14 +824,14 @@ async function handlePipelineIngest(request, env) {
 
   for (const c of list) {
     if (!c || typeof c !== 'object') throw new HttpError(400, 'invalid_capsule', 'Некорректная капсула');
-    const kind = c.kind === 'digest' ? 'digest' : c.kind === 'main' ? 'main' : null;
-    if (!kind) throw new HttpError(400, 'invalid_capsule', 'kind должен быть digest или main');
+    const kind = c.kind === 'digest' ? 'digest' : c.kind === 'main' ? 'main' : c.kind === 'analysis' ? 'analysis' : null;
+    if (!kind) throw new HttpError(400, 'invalid_capsule', 'kind должен быть digest, main или analysis');
     const title = cleanString(c.title, 240);
     const text = cleanString(c.text, 5000);
     if (!title || text.length < 10) throw new HttpError(400, 'invalid_capsule', 'Нужны title и text капсулы');
     const duration = Number(c.duration);
-    if (!Number.isFinite(duration) || duration < 10 || duration > 120) {
-      throw new HttpError(400, 'invalid_capsule', 'duration капсулы должна быть от 10 до 120 секунд');
+    if (!Number.isFinite(duration) || duration < 10 || duration > 180) {
+      throw new HttpError(400, 'invalid_capsule', 'duration капсулы должна быть от 10 до 180 секунд');
     }
     const bytes = decodeBase64Audio(c.audioBase64);
     const id = CAPSULE_ID_RE.test(String(c.id || '')) ? String(c.id) : `cap_${kind}_${randomId()}`;
@@ -763,18 +888,22 @@ async function handlePipelineIngest(request, env) {
           p.publishedAt,
         ),
     );
-    for (const s of p.sources) {
-      stmts.push(
-        db
-          .prepare(
-            `INSERT INTO seen (guid, first_seen, title, link, kind, capsule_id)
-             VALUES (?, ?, ?, ?, ?, ?)
-             ON CONFLICT(guid) DO UPDATE SET
-               kind = excluded.kind, capsule_id = excluded.capsule_id,
-               title = COALESCE(excluded.title, seen.title), link = COALESCE(excluded.link, seen.link)`,
-          )
-          .bind(s.guid, now, s.title || null, s.link || null, p.kind, p.id),
-      );
+    // Analysis capsules reuse already-published articles and must never mark them
+    // as processed for the news pipeline.
+    if (p.kind !== 'analysis') {
+      for (const s of p.sources) {
+        stmts.push(
+          db
+            .prepare(
+              `INSERT INTO seen (guid, first_seen, title, link, kind, capsule_id)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(guid) DO UPDATE SET
+                 kind = excluded.kind, capsule_id = excluded.capsule_id,
+                 title = COALESCE(excluded.title, seen.title), link = COALESCE(excluded.link, seen.link)`,
+            )
+            .bind(s.guid, now, s.title || null, s.link || null, p.kind, p.id),
+        );
+      }
     }
     stored.push({ id: p.id, kind: p.kind, duration: p.duration, bytes: p.bytes.byteLength, title: p.title });
   }
@@ -892,7 +1021,9 @@ async function handlePipelineMusicUpload(request, env) {
 
 async function handlePipelineReport(request, env) {
   const body = await readJson(request, 256 * 1024);
-  const source = ['news', 'music', 'pipeline', 'rss'].includes(String(body.source)) ? String(body.source) : 'pipeline';
+  const source = ['news', 'music', 'analysis', 'pipeline', 'rss'].includes(String(body.source))
+    ? String(body.source)
+    : 'pipeline';
   const level = ['info', 'warn', 'error'].includes(String(body.level)) ? String(body.level) : 'info';
   const message = cleanString(body.message, 400);
   if (!message) throw new HttpError(400, 'invalid_report', 'Нужно поле message');

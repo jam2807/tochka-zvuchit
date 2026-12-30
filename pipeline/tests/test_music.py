@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import base64
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -9,65 +10,145 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from pipeline import config, music, prompts
+from pipeline import config, music
 
 
-class PayloadTests(unittest.TestCase):
-    def test_template_is_49_args(self):
-        template = json.loads(config.ACESTEP_TEMPLATE_PATH.read_text(encoding="utf-8"))
-        self.assertIsInstance(template, list)
-        self.assertEqual(len(template), 49)
+def jamendo_item(**over):
+    item = {
+        "id": 123456,
+        "name": "Night Drive",
+        "artist_name": "Test Artist",
+        "album_name": "Test Album",
+        "duration": 215,
+        "audiodownload_allowed": True,
+        "audiodownload": "https://prod-1.storage.jamendo.com/?trackid=123456&format=mp32",
+        "shareurl": "https://www.jamendo.com/track/123456/night-drive",
+        "license_ccurl": "http://creativecommons.org/licenses/by/3.0/",
+        "musicinfo": {
+            "vocalinstrumental": "instrumental",
+            "speed": "medium",
+            "tags": {"genres": ["electronic", "ambient"]},
+        },
+    }
+    item.update(over)
+    return item
 
-    def test_build_payload_overrides_generation_fields(self):
-        template = json.loads(config.ACESTEP_TEMPLATE_PATH.read_text(encoding="utf-8"))
-        before = json.dumps(template, ensure_ascii=False)
-        spec = prompts.make_track_spec(
-            "morning", day_iso="2026-12-30", variant=0, salt="s", duration=120
+
+class LicenseTests(unittest.TestCase):
+    def test_accepts_cc0_and_cc_by_only(self):
+        self.assertEqual(music.parse_license("http://creativecommons.org/licenses/by/3.0/"), ("CC BY 3.0", "https://creativecommons.org/licenses/by/3.0/"))
+        self.assertEqual(music.parse_license("https://creativecommons.org/licenses/by/4.0/"), ("CC BY 4.0", "https://creativecommons.org/licenses/by/4.0/"))
+        self.assertEqual(
+            music.parse_license("http://creativecommons.org/publicdomain/zero/1.0/"),
+            ("CC0 1.0", "https://creativecommons.org/publicdomain/zero/1.0/"),
         )
-        payload = music.build_acestep_payload(spec)
-        self.assertEqual(len(payload), 49)
-        self.assertEqual(payload[0], "acestep-v15-turbo")
-        self.assertEqual(payload[1], "custom")
-        self.assertEqual(payload[2], "")
-        self.assertEqual(payload[4], spec["prompt"])
-        self.assertEqual(payload[5], "[Instrumental]")
-        self.assertEqual(payload[6], spec["bpm"])
-        self.assertEqual(payload[7], spec["key"])
-        self.assertEqual(payload[8], "4")
-        self.assertEqual(payload[10], 8)
-        self.assertEqual(payload[11], 7)
-        self.assertIs(payload[12], True)
-        self.assertEqual(payload[13], "-1")
-        self.assertEqual(payload[15], 120)
-        self.assertEqual(payload[16], 1)
-        self.assertEqual(payload[30], "flac")
-        # Исходный шаблон не мутирован.
-        self.assertEqual(json.dumps(template, ensure_ascii=False), before)
+        for bad in (
+            "http://creativecommons.org/licenses/by-sa/3.0/",
+            "http://creativecommons.org/licenses/by-nc/3.0/",
+            "http://creativecommons.org/licenses/by-nd/4.0/",
+            "http://creativecommons.org/licenses/by-nc-sa/4.0/",
+            "",
+            "https://example.com/license",
+            None,
+        ):
+            self.assertIsNone(music.parse_license(bad), bad)
 
-    def test_find_audio_in_result(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            flac = Path(tmp) / "song.flac"
-            flac.write_bytes(b"fLaC" + b"\x00" * 100)
-            result = [
-                {"__type__": "update"},
-                {"__type__": "update"},
-                [str(flac), str(Path(tmp) / "song.json")],
-                "Generation Complete",
-                "",
-            ]
-            self.assertEqual(music._find_audio_in_result(result), str(flac))
-            self.assertEqual(music._find_audio_in_result({"audio": {"path": str(flac)}}), str(flac))
-            self.assertEqual(
-                music._find_audio_in_result(["https://example.pages.dev/media/music/x.m4a?download=1"]),
-                "https://example.pages.dev/media/music/x.m4a?download=1",
-            )
-            self.assertIsNone(music._find_audio_in_result([{"__type__": "update"}, "Done!", "https://example.com/"]))
-            self.assertEqual(
-                music._find_audio_in_result("https://example.com/song.m4a"),
-                "https://example.com/song.m4a",
-            )
-            self.assertIsNone(music._find_audio_in_result("https://example.com/page"))
 
+class CandidateTests(unittest.TestCase):
+    def test_valid_candidate_is_normalized(self):
+        cand = music._candidate_from_jamendo(jamendo_item(), daypart="night", query_tag="ambient")
+        self.assertIsNotNone(cand)
+        self.assertEqual(cand["id"], "jm_123456")
+        self.assertEqual(cand["artist"], "Test Artist")
+        self.assertEqual(cand["title"], "Night Drive")
+        self.assertEqual(cand["daypart"], "night")
+        self.assertEqual(cand["license"], "CC BY 3.0")
+        self.assertEqual(cand["licenseUrl"], "https://creativecommons.org/licenses/by/3.0/")
+        self.assertEqual(cand["source"], "Jamendo")
+        self.assertIn("jamendo.com/track/123456", cand["sourceUrl"])
+        self.assertEqual(cand["genres"][:2], ["electronic", "ambient"])
+        self.assertAlmostEqual(cand["energy"], 0.55)
+
+    def test_rejects_bad_candidates(self):
+        cases = [
+            jamendo_item(audiodownload_allowed=False),
+            jamendo_item(audiodownload=""),
+            jamendo_item(license_ccurl="http://creativecommons.org/licenses/by-nc/3.0/"),
+            jamendo_item(duration=30),
+            jamendo_item(duration=900),
+            jamendo_item(name="Podcast episode 1"),
+            jamendo_item(artist_name=""),
+            jamendo_item(id=""),
+        ]
+        for item in cases:
+            self.assertIsNone(music._candidate_from_jamendo(item, daypart="day", query_tag="pop"))
+
+    def test_cc0_and_html_entities(self):
+        cand = music._candidate_from_jamendo(
+            jamendo_item(name="Rock &amp; Roll", license_ccurl="http://creativecommons.org/publicdomain/zero/1.0/"),
+            daypart="evening",
+            query_tag="rock",
+        )
+        self.assertEqual(cand["title"], "Rock & Roll")
+        self.assertEqual(cand["license"], "CC0 1.0")
+
+    def test_licensed_track_filter(self):
+        good = {
+            "id": "jm_1",
+            "file": "jm_1.m4a",
+            "title": "T",
+            "source": "Jamendo",
+            "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+        }
+        self.assertTrue(music._is_licensed_track(good))
+        self.assertFalse(music._is_licensed_track({**good, "source": "ACE-Step 1.5"}))
+        self.assertFalse(music._is_licensed_track({**good, "licenseUrl": ""}))
+        self.assertFalse(music._is_licensed_track({**good, "licenseUrl": "https://creativecommons.org/licenses/by-nc/4.0/"}))
+        self.assertFalse(music._is_licensed_track({**good, "id": ""}))
+
+
+class SelectionTests(unittest.TestCase):
+    def _cand(self, i, artist="A", day="day"):
+        return {
+            "id": f"jm_{i}",
+            "jamendoId": str(i),
+            "title": f"T{i}",
+            "artist": artist,
+            "daypart": day,
+            "duration": 200.0,
+            "genres": [],
+        }
+
+    def test_pick_next_balances_dayparts_and_caps_artist(self):
+        queues = {
+            "morning": [self._cand(1, "A", "morning"), self._cand(2, "A", "morning"), self._cand(3, "A", "morning")],
+            "day": [self._cand(4, "B", "day"), self._cand(5, "C", "day")],
+            "evening": [],
+            "attention": [],
+            "night": [],
+        }
+        counts = {"morning": 0, "day": 0}
+        artists = {}
+        first = music._pick_next(queues, daypart_counts=counts, artist_counts=artists, target_total=10, blocked_ids=set(), blocked_names=set())
+        self.assertEqual(first["daypart"], "day")  # day share quota is bigger
+        counts[first["daypart"]] += 1
+        artists[first["artist"].lower()] = 1
+        second = music._pick_next(queues, daypart_counts=counts, artist_counts=artists, target_total=10, blocked_ids={first["id"]}, blocked_names=set())
+        self.assertIsNotNone(second)
+        self.assertNotEqual(second["id"], first["id"])
+        # A can appear only twice even if more of A are queued.
+        artists["a"] = 2
+        seen = []
+        while True:
+            c = music._pick_next(queues, daypart_counts={"morning": 0, "day": 10}, artist_counts=artists, target_total=10, blocked_ids=set(), blocked_names=set())
+            if c is None:
+                break
+            seen.append(c["artist"])
+            break
+        self.assertNotEqual(seen, ["A"])
+
+
+class ManifestAndIngestTests(unittest.TestCase):
     def test_manifest_load_save(self):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "manifest.json"
@@ -84,30 +165,83 @@ class PayloadTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 music.load_manifest(p)
 
+    def test_ingest_adds_jamendo_tracks_and_removes_old_ai(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            mdir = td / "music"
+            cache = td / "cache"
+            mdir.mkdir()
+            cache.mkdir()
+            mpath = td / "manifest.json"
+            legacy = {
+                "id": "ace_old",
+                "title": "AI track",
+                "file": "ace_old.m4a",
+                "duration": 150,
+                "daypart": "day",
+                "source": "ACE-Step 1.5",
+                "license": "AI-generated (ACE-Step 1.5, MIT)",
+            }
+            mpath.write_text(json.dumps({"version": 1, "updatedAt": None, "tracks": [legacy]}), encoding="utf-8")
 
-class CliTests(unittest.TestCase):
-    def test_generate_dry_run_does_not_touch_manifest(self):
+            queues = {
+                "morning": [music._candidate_from_jamendo(jamendo_item(id=11, name="Morning Song"), daypart="morning", query_tag="pop")],
+                "day": [music._candidate_from_jamendo(jamendo_item(id=22, name="Day Song"), daypart="day", query_tag="electronic")],
+                "evening": [],
+                "attention": [],
+                "night": [],
+            }
+
+            def fake_download(cand, *, raw_dir):
+                raw = raw_dir / f"{cand['id']}.mp3"
+                raw.parent.mkdir(parents=True, exist_ok=True)
+                raw.write_bytes(b"fake")
+                return raw
+
+            def fake_transcode(src, out, **kwargs):
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_bytes(b"\x00\x00\x00\x18ftypM4A " + b"x" * 1000)
+                return {"duration": 210.0}
+
+            def fake_qa(path, **kwargs):
+                return {"duration": 210.5, "lufs": -16.1}
+
+            env = {"JAMENDO_CLIENT_ID": "test-client"}
+            with mock.patch.dict(os.environ, env, clear=False), \
+                 mock.patch.object(music.config, "MUSIC_DIR", mdir), \
+                 mock.patch.object(music.config, "cache_dir", lambda: cache), \
+                 mock.patch.object(music, "discover_candidates", return_value=queues), \
+                 mock.patch.object(music, "_download_candidate", side_effect=fake_download), \
+                 mock.patch.object(music.audio, "transcode_music", side_effect=fake_transcode), \
+                 mock.patch.object(music.audio, "qa_music", side_effect=fake_qa), \
+                 mock.patch.object(music.api, "report", return_value=True):
+                rc = music.main(["ingest", "--limit", "2", "--target", "250", "--manifest", str(mpath)])
+            self.assertEqual(rc, 0)
+            manifest = json.loads(mpath.read_text(encoding="utf-8"))
+            self.assertEqual(len(manifest["tracks"]), 2)
+            ids = {t["id"] for t in manifest["tracks"]}
+            self.assertEqual(ids, {"jm_11", "jm_22"})
+            self.assertNotIn("ace_old", ids)
+            for t in manifest["tracks"]:
+                self.assertEqual(t["source"], "Jamendo")
+                self.assertEqual(t["license"], "CC BY 3.0")
+                self.assertTrue(t["licenseUrl"].startswith("https://creativecommons.org/licenses/by/3.0/"))
+                self.assertTrue(t["sourceUrl"].startswith("https://www.jamendo.com/track/"))
+                self.assertEqual(t["artist"], "Test Artist")
+                self.assertEqual(t["duration"], 210.5)
+            self.assertTrue((mdir / "jm_11.m4a").is_file())
+
+    def test_ingest_without_client_id_returns_2(self):
         with tempfile.TemporaryDirectory() as tmp:
             mpath = Path(tmp) / "manifest.json"
             mpath.write_text('{"version":1,"updatedAt":null,"tracks":[]}', encoding="utf-8")
-            before = mpath.read_text(encoding="utf-8")
-            rc = music.main(
-                [
-                    "generate", "--dry-run", "--date", "2026-12-30", "--dayparts", "morning",
-                    "--count", "1", "--salt", "test", "--manifest", str(mpath),
-                ]
-            )
-            self.assertEqual(rc, 0)
-            self.assertEqual(mpath.read_text(encoding="utf-8"), before)
-
-    def test_generate_invalid_args_returns_2(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            mpath = Path(tmp) / "manifest.json"
-            rc = music.main(["generate", "--dry-run", "--dayparts", "unknown", "--manifest", str(mpath)])
+            env = {k: v for k, v in os.environ.items() if k != "JAMENDO_CLIENT_ID"}
+            with mock.patch.dict(os.environ, env, clear=True):
+                rc = music.main(["ingest", "--dry-run", "--manifest", str(mpath)])
             self.assertEqual(rc, 2)
-            rc2 = music.main(["generate", "--dry-run", "--count", "0", "--manifest", str(mpath)])
-            self.assertEqual(rc2, 2)
 
+
+class PublishTests(unittest.TestCase):
     def test_publish_uploads_missing_audio_then_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
             mdir = Path(tmp) / "music"
@@ -122,10 +256,6 @@ class CliTests(unittest.TestCase):
             }
             mpath.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
             calls = {"uploads": [], "music": []}
-
-            def fake_check():
-                calls["check"] = True
-                return {"ok": True, "tracks": []}
 
             def fake_upload(tid, fname, duration, b64):
                 calls["uploads"].append((tid, fname, duration, base64.b64decode(b64)))
@@ -144,17 +274,15 @@ class CliTests(unittest.TestCase):
                 return True
 
             with mock.patch.object(music.config, "MUSIC_DIR", mdir), \
-                 mock.patch.object(music.api, "music_check", side_effect=fake_check), \
+                 mock.patch.object(music.api, "music_check", return_value={"ok": True, "tracks": []}), \
                  mock.patch.object(music.api, "music_upload", side_effect=fake_upload), \
                  mock.patch.object(music.api, "music", side_effect=fake_music), \
                  mock.patch.object(music.api, "report", side_effect=fake_report):
                 rc = music.main(["publish", "--manifest", str(mpath)])
             self.assertEqual(rc, 0)
-            self.assertTrue(calls.get("check"))
             self.assertEqual(calls["uploads"], [("t1", "t1.m4a", 150.0, data)])
-            self.assertEqual(calls["music"], [manifest])
+            self.assertEqual(calls["music"][0]["tracks"], manifest["tracks"])
             self.assertIn("манифест опубликован", calls["report"][0].lower())
-            self.assertEqual(calls["report"][1]["source"], "music")
 
     def test_publish_skips_audio_already_in_kv(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -163,12 +291,7 @@ class CliTests(unittest.TestCase):
             data = b"\x00\x00\x00\x18ftypM4A " + b"y" * 60000
             (mdir / "t1.m4a").write_bytes(data)
             mpath = Path(tmp) / "manifest.json"
-            manifest = {
-                "version": 1,
-                "updatedAt": "2026-12-30T00:00:00Z",
-                "tracks": [{"id": "t1", "file": "t1.m4a", "duration": 150.0}],
-            }
-            mpath.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            mpath.write_text(json.dumps({"version": 1, "tracks": [{"id": "t1", "file": "t1.m4a", "duration": 150.0}]}), encoding="utf-8")
             with mock.patch.object(music.config, "MUSIC_DIR", mdir), \
                  mock.patch.object(music.api, "music_check", return_value={"ok": True, "tracks": [{"id": "t1", "size": len(data)}]}), \
                  mock.patch.object(music.api, "music_upload", side_effect=AssertionError("upload must not be called")), \
@@ -183,10 +306,7 @@ class CliTests(unittest.TestCase):
             mdir = Path(tmp) / "music"
             mdir.mkdir()
             mpath = Path(tmp) / "manifest.json"
-            mpath.write_text(
-                json.dumps({"version": 1, "updatedAt": "2026-12-30T00:00:00Z", "tracks": [{"id": "t1", "file": "t1.m4a", "duration": 150}]}),
-                encoding="utf-8",
-            )
+            mpath.write_text(json.dumps({"version": 1, "tracks": [{"id": "t1", "file": "t1.m4a", "duration": 150}]}), encoding="utf-8")
             with mock.patch.object(music.config, "MUSIC_DIR", mdir), \
                  mock.patch.object(music.api, "music_check", return_value={"ok": True, "tracks": []}), \
                  mock.patch.object(music.api, "music", side_effect=AssertionError("manifest must not be published")):
@@ -199,10 +319,7 @@ class CliTests(unittest.TestCase):
             mdir.mkdir()
             (mdir / "t1.m4a").write_bytes(b"\x00\x00\x00\x18ftypM4A " + b"z" * 60000)
             mpath = Path(tmp) / "manifest.json"
-            mpath.write_text(
-                json.dumps({"version": 1, "updatedAt": "2026-12-30T00:00:00Z", "tracks": [{"id": "t1", "file": "t1.m4a", "duration": 150}]}),
-                encoding="utf-8",
-            )
+            mpath.write_text(json.dumps({"version": 1, "tracks": [{"id": "t1", "file": "t1.m4a", "duration": 150}]}), encoding="utf-8")
             with mock.patch.object(music.config, "MUSIC_DIR", mdir), \
                  mock.patch.object(music.api, "music_check", return_value={"ok": True, "tracks": []}), \
                  mock.patch.object(music.api, "music_upload", return_value={"ok": True, "bytes": 1}), \

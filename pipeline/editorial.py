@@ -496,6 +496,165 @@ def parse_html(html_text: str, now: int | None = None) -> list[Article]:
     return articles
 
 
+_PUA_RE = re.compile(r"[\ue000-\uf8ff\u200b-\u200f\ufeff]")
+_META_RE = re.compile(
+    r'<meta[^>]+(?:property|name)=["\'](og:description|description)["\'][^>]*>',
+    re.IGNORECASE | re.DOTALL,
+)
+_CONTENT_ATTR_RE = re.compile(r'content=["\'](.*?)["\']', re.IGNORECASE | re.DOTALL)
+_P_RE = re.compile(r"<p[^>]*>(.*?)</p>", re.IGNORECASE | re.DOTALL)
+
+
+def _clean_page_fragment(fragment: str) -> str:
+    s = clean_text(fragment)
+    s = _PUA_RE.sub("", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def extract_lead_from_html(page_html: str) -> str:
+    """Извлекает лид статьи с её HTML-страницы (без LLM и без пересказа).
+
+    Приоритет: первый содержательный абзац (обычно полный лид с 2–3 предложениями),
+    запасной вариант — og:description / meta description.
+    """
+    raw = page_html or ""
+    meta_text = ""
+    for m in _META_RE.finditer(raw):
+        tag = m.group(0)
+        name = m.group(1).lower()
+        cm = _CONTENT_ATTR_RE.search(tag)
+        if not cm:
+            continue
+        val = _clean_page_fragment(cm.group(1))
+        if not val:
+            continue
+        if name == "og:description":
+            meta_text = val
+            break
+        if not meta_text:
+            meta_text = val
+    first_paragraph = ""
+    for m in _P_RE.finditer(raw):
+        text = _clean_page_fragment(re.sub(r"<(script|style)\b.*?</\1>", " ", m.group(1), flags=re.I | re.S))
+        if len(text) < 40:
+            continue
+        low = text.lower()
+        if any(bad in low for bad in ("нашли ошибку", "читайте также", "подписывайтесь", "реклама", "все права защищены")):
+            continue
+        first_paragraph = text
+        break
+    candidates = []
+    if first_paragraph:
+        candidates.append(first_paragraph)
+    if meta_text:
+        candidates.append(meta_text)
+    for cand in candidates:
+        if complete_sentences(cand):
+            return cand[:900]
+    if first_paragraph and len(first_paragraph) >= 40:
+        return first_paragraph[:900]
+    return meta_text[:900]
+
+
+def fetch_article_lead(link: str, *, timeout: float = 20.0) -> str:
+    """Загружает страницу статьи tochka.by и возвращает её полный лид."""
+    from . import api
+
+    if not link or not str(link).startswith("https://tochka.by/articles/"):
+        return ""
+    try:
+        _, raw, _ = api.http_request(
+            link,
+            method="GET",
+            timeout=timeout,
+            attempts=2,
+            headers={"Accept": "text/html,application/xhtml+xml", "Accept-Language": "ru-RU,ru;q=0.9"},
+        )
+    except Exception:
+        return ""
+    try:
+        page = raw.decode("utf-8", errors="replace")
+    except Exception:
+        return ""
+    return extract_lead_from_html(page)
+
+
+def extract_context_from_html(page_html: str, *, max_chars: int = 2600) -> str:
+    """Несколько первых содержательных абзацев статьи — материал для «Разбора»."""
+    raw = page_html or ""
+    paragraphs: list[str] = []
+    used = 0
+    for m in _P_RE.finditer(raw):
+        text = _clean_page_fragment(re.sub(r"<(script|style)\b.*?</\1>", " ", m.group(1), flags=re.I | re.S))
+        if len(text) < 50:
+            continue
+        low = text.lower()
+        if any(bad in low for bad in ("нашли ошибку", "читайте также", "подписывайтесь", "реклама", "все права защищены")):
+            continue
+        if text in paragraphs:
+            continue
+        if used + len(text) + 1 > max_chars:
+            if not paragraphs:
+                paragraphs.append(text[:max_chars])
+            break
+        paragraphs.append(text)
+        used += len(text) + 1
+    if paragraphs:
+        return " ".join(paragraphs)[:max_chars]
+    return extract_lead_from_html(raw)[:max_chars]
+
+
+def fetch_article_context(link: str, *, timeout: float = 20.0, max_chars: int = 2600) -> str:
+    """Загружает страницу статьи и возвращает первые абзацы для анализа."""
+    from . import api
+
+    if not link or not str(link).startswith("https://tochka.by/articles/"):
+        return ""
+    try:
+        _, raw, _ = api.http_request(
+            link,
+            method="GET",
+            timeout=timeout,
+            attempts=2,
+            headers={"Accept": "text/html,application/xhtml+xml", "Accept-Language": "ru-RU,ru;q=0.9"},
+        )
+    except Exception:
+        return ""
+    return extract_context_from_html(raw.decode("utf-8", errors="replace"), max_chars=max_chars)
+
+
+def enrich_article_with_site(article: Article, *, cache: dict[str, str] | None = None) -> Article:
+    """Подменяет RSS-анонс полным лидом со страницы статьи, если он доступен."""
+    if cache is not None and article.guid in cache:
+        lead = cache[article.guid]
+    else:
+        lead = fetch_article_lead(article.link)
+        if cache is not None:
+            cache[article.guid] = lead
+    if not lead:
+        return article
+    site_sentences = complete_sentences(lead)
+    if not site_sentences:
+        return article
+    # Если страница дала только обрезанный/странный текст, RSS-анонс может быть полнее.
+    current_len = len(" ".join(article.sentences or []))
+    site_len = len(" ".join(site_sentences))
+    if current_len > site_len + 120:
+        return article
+    return Article(
+        guid=article.guid,
+        title=article.title,
+        link=article.link,
+        lead=lead,
+        category=article.category,
+        rubric=article.rubric,
+        published_at=article.published_at,
+        source=article.source + "+site",
+        sentences=site_sentences,
+    )
+
+
 def _clip_words(text: str, limit: int) -> str:
     s = re.sub(r"\s+", " ", (text or "").strip())
     if len(s) <= limit:
@@ -637,11 +796,8 @@ def pick_main(eligible: list[Article], new_guids: set[str]) -> Article | None:
     return candidates[0]
 
 
-def select_digest(eligible: list[Article], size: int = DIGEST_SIZE) -> list[Article]:
-    """До `size` самых свежих статей с приоритетом разнообразия рубрик."""
-    if not eligible:
-        return []
-    ordered = sorted(eligible, key=lambda a: (a.published_at,), reverse=True)
+def pick_diverse_articles(ordered: list[Article], size: int = DIGEST_SIZE) -> list[Article]:
+    """Выбирает до `size` статей из заданного порядка, приоритет — разные рубрики."""
     picked: list[Article] = []
     used_rubrics: set[str] = set()
     rest: list[Article] = []
@@ -659,6 +815,48 @@ def select_digest(eligible: list[Article], size: int = DIGEST_SIZE) -> list[Arti
         picked.append(art)
     picked.sort(key=lambda a: (a.published_at,), reverse=True)
     return picked
+
+
+def select_digest(eligible: list[Article], size: int = DIGEST_SIZE) -> list[Article]:
+    """До `size` самых свежих статей с приоритетом разнообразия рубрик."""
+    if not eligible:
+        return []
+    ordered = sorted(eligible, key=lambda a: (a.published_at,), reverse=True)
+    return pick_diverse_articles(ordered, size)
+
+
+def select_digest_variants(
+    eligible: list[Article],
+    recent_capsules: list[dict] | None = None,
+    *,
+    size: int = 3,
+    max_variants: int = 2,
+) -> list[list[Article]]:
+    """Несколько разных дайджестов из свежей ленты (без повтора набора из recent).
+
+    Первый вариант — самые свежие материалы с разными рубриками; следующие —
+    со сдвигом по списку свежести, чтобы наборы тем отличались.
+    """
+    if not eligible or size < 2 or max_variants < 1:
+        return []
+    ordered = sorted(eligible, key=lambda a: (a.published_at,), reverse=True)
+    recent_sets = _recent_digest_sets(recent_capsules)
+    out: list[list[Article]] = []
+    seen_sets: set[frozenset[str]] = set()
+    max_shift = max(1, len(ordered))
+    for shift in range(max_shift):
+        rotated = ordered[shift:] + ordered[:shift]
+        picked = pick_diverse_articles(rotated, size)
+        if len(picked) < 2:
+            continue
+        key = frozenset(a.guid for a in picked)
+        if key in seen_sets or key in recent_sets:
+            continue
+        out.append(picked)
+        seen_sets.add(key)
+        if len(out) >= max_variants:
+            break
+    return out
 
 
 def _recent_digest_sets(recent_capsules: list[dict] | None) -> list[frozenset[str]]:

@@ -66,6 +66,11 @@
   var capsuleList = $('capsuleList');
   var eventsMeta = $('eventsMeta');
   var eventsList = $('eventsList');
+  var analysisFormat = $('analysisFormat');
+  var analysisFrequency = $('analysisFrequency');
+  var btnSaveAnalysis = $('btnSaveAnalysis');
+  var analysisMeta = $('analysisMeta');
+  var analysisNote = $('analysisNote');
 
   var modalBackdrop = $('modalBackdrop');
   var modalTitle = $('modalTitle');
@@ -145,16 +150,22 @@
     }
   }
 
+  function capsuleKindLabel(kind) {
+    if (kind === 'digest') return 'Дайджест';
+    if (kind === 'analysis') return 'Разбор';
+    return 'Главная тема';
+  }
+
   function kindLabel(item) {
     if (!item) return '—';
-    if (item.kind === 'speech') return item.capsuleKind === 'digest' ? 'Дайджест' : 'Главная тема';
+    if (item.kind === 'speech') return capsuleKindLabel(item.capsuleKind || 'main');
     if (item.kind === 'jingle') return 'Джингл';
     return 'Музыка';
   }
 
   function kindClass(item) {
     if (!item) return 'kind-off';
-    if (item.kind === 'speech') return 'kind-' + (item.capsuleKind === 'digest' ? 'digest' : 'main');
+    if (item.kind === 'speech') return 'kind-' + (item.capsuleKind || 'main');
     if (item.kind === 'jingle') return 'kind-jingle';
     return 'kind-music';
   }
@@ -163,6 +174,7 @@
     if (!block) return '—';
     if (block.launch) return 'Старт эфира';
     if (block.slot === 'digest') return 'Дайджест';
+    if (block.slot === 'analysis') return 'Разбор';
     if (block.slot === 'main') return 'Главная тема';
     return 'Музыка';
   }
@@ -312,8 +324,8 @@
 
   function setBusy(value) {
     busy = Boolean(value);
-    [btnStart, btnStop, btnRebuild, btnEmergency, btnRefreshTop].forEach(function (btn) {
-      btn.disabled = busy;
+    [btnStart, btnStop, btnRebuild, btnEmergency, btnRefreshTop, btnSaveAnalysis].forEach(function (btn) {
+      if (btn) btn.disabled = busy;
     });
   }
 
@@ -472,6 +484,28 @@
     });
   }
 
+  function onSaveAnalysis() {
+    if (busy) return;
+    var body = { format: analysisFormat.value, frequency: analysisFrequency.value };
+    runAction(function () {
+      return api('/api/admin/analysis', { method: 'POST', body: body });
+    }, function (res) {
+      var a = res.analysis || {};
+      var labels = {
+        dialogue: 'диалог двух ведущих',
+        monologue: 'монолог',
+        hourly: '1 раз в час (:40)',
+        twice: '2 раза в час (:20 и :50)',
+        off: 'выключен',
+      };
+      var text = 'Настройки разбора сохранены: ' + (labels[a.format] || a.format) + ', ' + (labels[a.frequency] || a.frequency) + '.';
+      var d = res.dispatch;
+      if (d && d.ok) text += ' Запуск analysis.yml отправлен.';
+      else if (d && d.skipped && a.frequency !== 'off') text += ' Ручной запуск из пульта не сработал (' + (d.reason || d.message || 'нет GITHUB_TOKEN') + '), но cron продолжит работу.';
+      return text;
+    });
+  }
+
   function onEmergency() {
     if (!state) return;
     var live = state.settings.enabled;
@@ -532,7 +566,7 @@
       modeSub.textContent = 'Звучит стартовый блок: джингл и музыкальная подложка. Затем плееры перейдут на ближайший десятиминутный отрезок полной сетки.';
     } else {
       modeTitle.textContent = 'Эфир идёт';
-      modeSub.textContent = 'Полный эфир: новости по сетке :00/:10/:30/:40 и AI-музыка. Начатый десятиминутный отрезок неизменен — свежие новости попадут в следующий.';
+      modeSub.textContent = 'Полный эфир: новости в начале каждого 10-минутного отрезка (:00/:30 — дайджест, остальные — главные темы), разбор по расписанию и лицензионная музыка. Начатый отрезок неизменен — свежие новости попадут в следующий.';
     }
 
     btnStart.hidden = live && !emergency;
@@ -571,7 +605,7 @@
     // Stats.
     var caps = (state.queues && state.queues.capsules) || {};
     statCapsulesValue.textContent = String(caps.total || 0);
-    statCapsulesSub.textContent = 'Дайджестов: ' + (caps.digest || 0) + ' · Главных тем: ' + (caps.main || 0);
+    statCapsulesSub.textContent = 'Дайджестов: ' + (caps.digest || 0) + ' · Главных тем: ' + (caps.main || 0) + ' · Разборов: ' + (caps.analysis || 0);
     statCapsulesFoot.textContent = 'Увидено материалов в базе: ' + (caps.seenCount || 0);
 
     var manifest = state.manifest || {};
@@ -603,6 +637,21 @@
       statDispatchSub.textContent = 'Репозиторий: ' + (config.repo || '—');
       statDispatchFoot.textContent = 'Ручных запусков из пульта ещё не было';
     }
+
+    // Analysis settings.
+    var analysis = settings.analysis || { format: 'dialogue', frequency: 'hourly', slots: [40] };
+    if (document.activeElement !== analysisFormat) analysisFormat.value = analysis.format || 'dialogue';
+    if (document.activeElement !== analysisFrequency) analysisFrequency.value = analysis.frequency || 'hourly';
+    var formatLabel = analysis.format === 'monologue' ? 'монолог' : 'диалог';
+    var freqLabel = analysis.frequency === 'off'
+      ? 'выключен'
+      : analysis.frequency === 'twice'
+        ? '2 раза в час (:20 и :50)'
+        : '1 раз в час (:40)';
+    analysisMeta.textContent = 'Разборов в очереди: ' + (caps.analysis || 0) + ' · ' + formatLabel + ' · ' + freqLabel;
+    analysisNote.textContent = analysis.frequency === 'off'
+      ? 'Разбор выключен: в слотах звучат обычные главные темы. Включить можно в любой момент.'
+      : 'Разборы готовятся с помощью ИИ по 2–4 свежим статьям портала; пометка об этом есть в плеере и на странице «Музыка и лицензии». Если разбора нет, в слоте звучит обычная главная тема.';
 
     // Now playing list.
     clear(blockItems);
@@ -733,7 +782,7 @@
       var speech = Array.isArray(seg.speech) ? seg.speech : [];
       if (speech.length) {
         speech.forEach(function (sp) {
-          speechTd.appendChild(el('span', '', (sp.kind === 'digest' ? 'Дайджест · ' : 'Главная тема · ') + (sp.title || '')));
+          speechTd.appendChild(el('span', '', capsuleKindLabel(sp.kind) + ' · ' + (sp.title || '')));
           speechTd.appendChild(el('small', '', fmtDur(sp.duration) + (sp.id ? ' · ' + sp.id : '')));
         });
       } else {
@@ -760,7 +809,7 @@
       var left = el('div');
       left.appendChild(el('div', 'capsule-title', c.title || 'Без названия'));
       var meta = el('div', 'capsule-meta');
-      meta.appendChild(el('span', 'mini-chip' + (c.kind === 'main' ? ' main' : ''), c.kind === 'digest' ? 'Дайджест' : 'Главная тема'));
+      meta.appendChild(el('span', 'mini-chip' + (c.kind === 'main' ? ' main' : ''), capsuleKindLabel(c.kind)));
       if (c.rubric) meta.appendChild(el('span', '', c.rubric));
       if (c.voice) meta.appendChild(el('span', '', 'голос: ' + c.voice));
       meta.appendChild(el('span', '', fmtDur(c.duration)));
@@ -775,6 +824,31 @@
         meta.appendChild(a);
       }
       left.appendChild(meta);
+      if (c.kind === 'analysis' && c.text) {
+        var det = el('details', 'analysis-script');
+        det.appendChild(el('summary', '', 'Сценарий разбора и источники'));
+        det.appendChild(el('pre', '', c.text));
+        var srcs = Array.isArray(c.sources) ? c.sources : [];
+        if (srcs.length) {
+          var list = el('ul', 'analysis-sources');
+          srcs.forEach(function (s) {
+            var li = el('li');
+            var sl = safeHttpUrl(s.link);
+            if (sl) {
+              var sa = el('a', '', s.title || sl);
+              sa.href = sl;
+              sa.target = '_blank';
+              sa.rel = 'noopener noreferrer';
+              li.appendChild(sa);
+            } else {
+              li.textContent = s.title || '';
+            }
+            list.appendChild(li);
+          });
+          det.appendChild(list);
+        }
+        left.appendChild(det);
+      }
       row.appendChild(left);
       capsuleList.appendChild(row);
     });
@@ -822,6 +896,7 @@
   btnStop.addEventListener('click', onStop);
   btnRebuild.addEventListener('click', onRebuild);
   btnEmergency.addEventListener('click', onEmergency);
+  btnSaveAnalysis.addEventListener('click', onSaveAnalysis);
 
   token = readStoredToken();
   if (token) {

@@ -119,6 +119,32 @@
       </article>
     </section>
 
+    <section class="card" aria-label="Настройки разбора" style="margin-bottom:16px">
+      <div class="card-head-row">
+        <h3>Разбор по материалам Точки.бай</h3>
+        <span id="analysisMeta">—</span>
+      </div>
+      <div class="analysis-controls">
+        <label class="analysis-field">
+          <span>Формат</span>
+          <select id="analysisFormat">
+            <option value="dialogue">Диалог двух ведущих</option>
+            <option value="monologue">Монолог</option>
+          </select>
+        </label>
+        <label class="analysis-field">
+          <span>Частота</span>
+          <select id="analysisFrequency">
+            <option value="hourly">1 раз в час (:40)</option>
+            <option value="twice">2 раза в час (:20 и :50)</option>
+            <option value="off">Выключено</option>
+          </select>
+        </label>
+        <button class="btn btn-primary" id="btnSaveAnalysis" type="button">Сохранить настройки разбора</button>
+      </div>
+      <p class="control-sub" id="analysisNote">Разбор готовится с помощью ИИ по 2–4 свежим статьям портала. Если разбора нет или он не прошёл проверку, в слоте звучит обычная главная тема.</p>
+    </section>
+
     <section class="two-col">
       <article class="card">
         <div class="card-head-row">

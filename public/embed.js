@@ -210,7 +210,7 @@
     '    <div class="tz-info">',
     '      <div class="tz-kicker" data-kicker>Прямой эфир</div>',
     '      <div class="tz-title" data-title aria-live="polite">Включите эфир</div>',
-    '      <div class="tz-sub" data-subtitle>Новости Точки.by и музыка, созданная нейросетью</div>',
+    '      <div class="tz-sub" data-subtitle>Новости Точки.by, разборы и лицензионная музыка</div>',
     '      <div class="tz-tags" data-tags hidden><span data-tag-slot></span><span data-tag-daypart></span></div>',
     '    </div>',
     '    <div class="tz-controls">',
@@ -404,9 +404,13 @@
 
     function slotNameFor(item) {
       if (!item) return '';
-      if (item.kind === 'speech') return item.capsuleKind === 'digest' ? 'Дайджест' : 'Главная тема';
+      if (item.kind === 'speech') {
+        if (item.capsuleKind === 'digest') return 'Дайджест';
+        if (item.capsuleKind === 'analysis') return 'Разбор';
+        return 'Главная тема';
+      }
       if (item.kind === 'jingle') return 'Старт эфира';
-      return 'AI-музыка';
+      return 'Музыка';
     }
 
     function setPhase(phase) {
@@ -442,9 +446,14 @@
       if (phase === 'playing' && item && block) {
         badge = 'В эфире';
         if (item.kind === 'speech') {
-          kicker = 'Новости • ' + (item.capsuleKind === 'digest' ? 'Дайджест' : 'Главная тема');
+          if (item.capsuleKind === 'analysis') {
+            kicker = 'Разбор • по материалам Точки.бай';
+            subtitle = item.subtitle || 'Подготовлен с помощью ИИ';
+          } else {
+            kicker = 'Новости • ' + (item.capsuleKind === 'digest' ? 'Дайджест' : 'Главная тема');
+            subtitle = item.subtitle || 'Точка.by';
+          }
           title = item.title || 'Новости Точки';
-          subtitle = item.subtitle || 'Точка.by';
           readUrl = safeLink(item.link);
         } else if (item.kind === 'jingle') {
           kicker = 'Эфир начинается';
@@ -453,7 +462,7 @@
         } else {
           kicker = 'Сейчас в эфире';
           title = item.title || 'Точка Звучит';
-          subtitle = item.subtitle || 'AI-музыка';
+          subtitle = item.subtitle || 'Лицензионная музыка';
         }
         slotTag = slotNameFor(item);
         daypartTag = block.emergency || block.fallback
@@ -500,8 +509,8 @@
         kicker = 'Прямой эфир';
         title = state.live ? 'Эфир уже идёт' : 'Включите «Точку Звучит»';
         subtitle = state.live
-          ? 'Новости и AI-музыка прямо сейчас. Нажмите Play, чтобы слушать.'
-          : 'Новости Точки.by и музыка, созданная нейросетью. 24/7, бесплатно.';
+          ? 'Новости каждые 10 минут, разборы и лицензионная музыка. Нажмите Play, чтобы слушать.'
+          : 'Новости Точки.by, разборы и лицензионная музыка. 24/7, бесплатно.';
         daypartText = currentBlockTitle() || 'Точка Звучит';
         stateText = 'Нажмите Play, чтобы слушать';
         playLabel = 'Включить эфир';
@@ -1222,9 +1231,15 @@
               artwork.push({ src: new URL('/icon-512.png', homeUrl).href, sizes: '512x512', type: 'image/png' });
             } catch (e) {}
           }
+          var mediaArtist = 'Точка Звучит • Музыка';
+          if (state.item.kind === 'speech') {
+            mediaArtist = state.item.capsuleKind === 'analysis' ? 'Точка Звучит • Разбор' : 'Точка Звучит • Новости';
+          } else if (state.item.artist) {
+            mediaArtist = state.item.artist + ' • Точка Звучит';
+          }
           navigator.mediaSession.metadata = new window.MediaMetadata({
             title: state.item.title || 'Точка Звучит',
-            artist: state.item.kind === 'speech' ? 'Точка Звучит • Новости' : 'Точка Звучит • AI-музыка',
+            artist: mediaArtist,
             album: 'Точка Звучит',
             artwork: artwork,
           });

@@ -16,7 +16,8 @@ function makeManifest(count = 14) {
     tracks.push({
       id: `track_${i}`,
       title: `Трек ${i}`,
-      subtitle: 'Тестовый блок',
+      artist: `Артист ${i % 4}`,
+      subtitle: `Артист ${i % 4}`,
       file: `track_${i}.m4a`,
       duration: 130 + (i % 5) * 10,
       bpm: 100 + i,
@@ -24,10 +25,11 @@ function makeManifest(count = 14) {
       genres: ['indie electronic'],
       energy: 0.7,
       lufs: -16,
-      generatedAt: '2026-12-30T00:00:00Z',
-      source: 'ACE-Step 1.5',
-      license: 'AI-generated (ACE-Step 1.5, MIT)',
-      prompt: 'Instrumental test groove',
+      addedAt: '2026-12-30T00:00:00Z',
+      source: 'Jamendo',
+      sourceUrl: `https://www.jamendo.com/track/${i + 1}`,
+      license: 'CC BY 4.0',
+      licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
     });
   }
   return { version: 1, updatedAt: '2026-12-30T00:00:00Z', tracks };
@@ -621,7 +623,7 @@ test('music audio: pipeline upload/check, public KV streaming with Range, schedu
   }
 });
 
-test('fixed-clock schedule: started segments stay immutable, fresh news enters upcoming windows, 72h expiry', async () => {
+test('fixed-clock schedule: news every 10 minutes, music rotation across segments, archive retention', async () => {
   const env = createEnv({ GITHUB_TOKEN: 'test' });
   // 2026-12-30 07:00:00 in Minsk (UTC+3) = 04:00:00 UTC.
   const base = Date.UTC(2026, 11, 30, 4, 0, 0) / 1000;
@@ -635,18 +637,10 @@ test('fixed-clock schedule: started segments stay immutable, fresh news enters u
     kind: 'digest',
     title: 'Старый дайджест',
     duration: 60,
-    createdAt: base - 73 * 3600,
-  });
-  insertCapsule(env.DB, {
-    id: 'stale-main',
-    kind: 'main',
-    title: 'Старая главная тема',
-    duration: 45,
-    createdAt: base - 73 * 3600,
+    createdAt: base - 8 * 86400,
   });
   await setSetting(env.DB, 'enabled', '1', base + 1);
 
-  const fetchCalls = [];
   const handler = async (url) => {
     if (url === `${ASSETS}/music/manifest.json`) return jsonResponse(makeManifest());
     return notFound();
@@ -657,10 +651,10 @@ test('fixed-clock schedule: started segments stay immutable, fresh news enters u
     assert.equal(sum1.built, 7);
     assert.equal(sum1.currentIncluded, true);
     assert.equal(sum1.keptCurrent, false);
-    assert.equal(sum1.capsulesAvailable, 5);
+    assert.equal(sum1.capsulesAvailable, 6);
     assert.equal(sum1.musicTracks, 14);
+    assert.deepEqual(sum1.analysisSlots, [40]);
     assert.ok(calls.some((c) => c.url === `${ASSETS}/music/manifest.json`));
-    fetchCalls.push(...calls);
 
     const seg = (start) => env.DB.prepare('SELECT * FROM segments WHERE id = ?').bind(`seg_${start}`).first();
     const payloadOf = (start) => JSON.parse(seg(start).payload);
@@ -674,10 +668,12 @@ test('fixed-clock schedule: started segments stay immutable, fresh news enters u
     assert.equal(pBase.items[0].url, '/api/audio/capsule/dig-1.m4a');
     assert.equal(pBase.items[0].link, null);
 
+    const allMusicIds = [];
     for (let i = 0; i < 7; i++) {
       const start = base + i * 600;
       const p = payloadOf(start);
       assert.ok(Math.abs(totalDur(p) - 600) < 0.05, `segment ${start} total ${totalDur(p)}`);
+      assert.equal(p.items[0].kind, 'speech', `segment ${start} must open with speech`);
       let cursor = 0;
       for (const it of p.items) {
         assert.ok(Math.abs(it.startSec - cursor) < 0.01, `gap before ${it.id}`);
@@ -688,21 +684,32 @@ test('fixed-clock schedule: started segments stay immutable, fresh news enters u
       assert.ok(music.length >= 1);
       for (const m of music) {
         assert.ok(m.url.startsWith(`${ASSETS}/api/audio/music/`));
-        assert.equal(m.isAi, true);
+        assert.equal(m.isAi, undefined, 'AI labels removed');
+        assert.ok(!String(m.subtitle || '').includes('AI'));
+        assert.ok(m.trackId);
+        assert.ok(m.artist);
+        allMusicIds.push(m.trackId);
       }
+      if (i > 0) assert.equal(p.slot === 'music', false, 'no music-only news slots');
     }
+    // 7 segments * 3-4 tracks = 21-28 picks; a 14-track library is enough for one cycle without repeats.
+    assert.ok(allMusicIds.length > 14);
+    // Once a library is exhausted the rotation starts a new round; adjacent picks still differ.
+    for (let i = 1; i < allMusicIds.length; i++) assert.notEqual(allMusicIds[i], allMusicIds[i - 1]);
 
     assert.equal(payloadOf(base + 600).items[0].capsuleId, 'main-1');
-    assert.equal(payloadOf(base + 1200).slot, 'music');
-    assert.ok(payloadOf(base + 1200).items.every((it) => it.kind === 'music'));
+    assert.equal(payloadOf(base + 600).slot, 'main');
+    assert.equal(payloadOf(base + 1200).items[0].capsuleId, 'main-2');
     assert.equal(payloadOf(base + 1800).items[0].capsuleId, 'dig-2');
-    assert.equal(payloadOf(base + 2400).items[0].capsuleId, 'main-2');
-    assert.equal(payloadOf(base + 3000).slot, 'music');
+    // :40 is reserved for analysis; without analysis capsules it falls back to a main story.
+    assert.equal(payloadOf(base + 2400).slot, 'main');
+    assert.equal(payloadOf(base + 2400).items[0].capsuleId, 'main-1');
+    assert.equal(payloadOf(base + 3000).slot, 'main');
+    assert.equal(payloadOf(base + 3000).items[0].capsuleId, 'main-2');
     assert.equal(payloadOf(base + 3600).items[0].capsuleId, 'dig-3');
 
-    // Stale capsules were deactivated.
-    assert.equal(env.DB.prepare('SELECT active FROM capsules WHERE id = ?').bind('stale-dig').first().active, 0);
-    assert.equal(env.DB.prepare('SELECT active FROM capsules WHERE id = ?').bind('stale-main').first().active, 0);
+    // Stale capsule is older than TTL but kept as part of the minimum archive (< 8 per kind).
+    assert.equal(env.DB.prepare('SELECT active FROM capsules WHERE id = ?').bind('stale-dig').first().active, 1);
 
     // Public state at 07:02:05.
     const nowResp = await buildNowResponse(env.DB, env, base + 125);
@@ -715,8 +722,9 @@ test('fixed-clock schedule: started segments stay immutable, fresh news enters u
     assert.equal(nowResp.block.items[0].capsuleId, 'dig-1');
     const firstMusic = nowResp.block.items.find((it) => it.kind === 'music');
     assert.ok(firstMusic.url.startsWith(`${ASSETS}/api/audio/music/`));
+    assert.match(firstMusic.artist, /^Артист \d+$/);
 
-    // Manifest fetched from Pages is cached in D1.
+    // Manifest fetched from Worker static assets is cached in D1.
     const cached = env.DB.prepare("SELECT value FROM settings WHERE key = 'music_manifest'").first();
     assert.ok(cached && cached.value.includes('track_0.m4a'));
 
@@ -731,24 +739,181 @@ test('fixed-clock schedule: started segments stay immutable, fresh news enters u
     assert.equal(sum2.built, 6);
     assert.equal(seg(base).payload, beforeBase, '07:00 segment must stay immutable');
     assert.equal(seg(base + 600).payload, beforeCur, '07:10 current segment must stay immutable');
-    assert.equal(payloadOf(base + 1200).slot, 'music');
+    assert.equal(payloadOf(base + 1200).items[0].capsuleId, 'main-new');
     assert.equal(payloadOf(base + 1800).items[0].capsuleId, 'dig-new');
-    assert.equal(payloadOf(base + 2400).items[0].capsuleId, 'main-new');
-    assert.equal(payloadOf(base + 3000).slot, 'music');
+    assert.equal(payloadOf(base + 2400).items[0].capsuleId, 'main-2');
+    assert.equal(payloadOf(base + 3000).items[0].capsuleId, 'main-new');
     assert.equal(payloadOf(base + 3600).items[0].capsuleId, 'dig-2');
-    assert.equal(payloadOf(base + 4200).items[0].capsuleId, 'main-2');
+    assert.equal(payloadOf(base + 4200).items[0].capsuleId, 'main-1');
 
-    // After 72 hours all capsules expire; future segments become music-only.
-    const later = base + 75 * 3600;
+    // Even after 8 days the last kept capsules continue opening every ten-minute block.
+    const later = base + 8 * 86400;
     const sum3 = await rebuildSchedule(env.DB, env, { now: later, horizonSec: 600, source: 'test' });
-    assert.equal(sum3.capsulesAvailable, 0);
-    const activeCount = env.DB.prepare('SELECT COUNT(*) AS n FROM capsules WHERE active = 1').first();
-    assert.equal(activeCount.n, 0);
+    assert.ok(sum3.capsulesAvailable > 0);
     const rows = env.DB.prepare('SELECT payload FROM segments WHERE starts_at >= ?').bind(later).all();
     assert.ok(rows.results.length >= 1);
     for (const r of rows.results) {
       const p = JSON.parse(r.payload);
-      assert.ok(p.items.every((it) => it.kind !== 'speech'));
+      assert.equal(p.items[0].kind, 'speech');
     }
   });
+});
+
+test('capsule retention: last 8 per kind stay active, older than 7 days beyond that are retired', async () => {
+  const env = createEnv();
+  const now = 1798700000;
+  for (let i = 0; i < 10; i++) {
+    insertCapsule(env.DB, { id: `old-dig-${i}`, kind: 'digest', title: `Старый дайджест ${i}`, duration: 50, createdAt: now - 8 * 86400 + i * 10 });
+    insertCapsule(env.DB, { id: `old-main-${i}`, kind: 'main', title: `Старая тема ${i}`, duration: 20, createdAt: now - 8 * 86400 + i * 10 });
+  }
+  insertCapsule(env.DB, { id: 'fresh-dig', kind: 'digest', title: 'Свежий дайджест', duration: 50, createdAt: now - 60 });
+  await withFetch(notFound, async () => {
+    await rebuildSchedule(env.DB, env, { now, horizonSec: 600, source: 'test' });
+  });
+  const activeDig = env.DB.prepare("SELECT COUNT(*) AS n FROM capsules WHERE active = 1 AND kind = 'digest'").first().n;
+  const activeMain = env.DB.prepare("SELECT COUNT(*) AS n FROM capsules WHERE active = 1 AND kind = 'main'").first().n;
+  // digest: fresh stays + 8 newest expired = 9; main: 8 newest expired.
+  assert.equal(activeDig, 9);
+  assert.equal(activeMain, 8);
+  assert.equal(env.DB.prepare('SELECT active FROM capsules WHERE id = ?').bind('old-dig-0').first().active, 0);
+  assert.equal(env.DB.prepare('SELECT active FROM capsules WHERE id = ?').bind('old-dig-1').first().active, 0);
+  assert.equal(env.DB.prepare('SELECT active FROM capsules WHERE id = ?').bind('old-dig-2').first().active, 1);
+  assert.equal(env.DB.prepare('SELECT active FROM capsules WHERE id = ?').bind('old-main-0').first().active, 0);
+  assert.equal(env.DB.prepare('SELECT active FROM capsules WHERE id = ?').bind('old-main-1').first().active, 0);
+  assert.equal(env.DB.prepare('SELECT active FROM capsules WHERE id = ?').bind('old-main-2').first().active, 1);
+});
+
+test('analysis capsule: ingest does not mark sources seen, admin settings switch format/frequency, credits expose licenses', async () => {
+  const env = createEnv();
+  const base = Date.UTC(2026, 11, 30, 4, 0, 0) / 1000;
+  await setSetting(env.DB, 'enabled', '1', base + 5);
+  const audio = sampleM4a(12000, 11);
+  const srcLink = 'https://tochka.by/articles/economics/test-analysis/';
+
+  // Unauthorized admin settings request is rejected.
+  assert.equal((await call(env, '/api/admin/analysis', { method: 'POST', body: { frequency: 'off' } })).res.status, 401);
+
+  const ingestNews = await call(env, '/api/pipeline/ingest', {
+    method: 'POST',
+    token: env.PIPELINE_TOKEN,
+    body: {
+      capsules: [
+        {
+          id: 'main_news_1',
+          kind: 'main',
+          title: 'Главная тема',
+          text: 'Заголовок. Первое предложение. Подробнее — на портале Точка.бай.',
+          duration: 25,
+          audioBase64: Buffer.from(audio).toString('base64'),
+          sources: [{ guid: srcLink, title: 'Тема', link: srcLink }],
+        },
+      ],
+    },
+  });
+  assert.equal(ingestNews.res.status, 200);
+
+  const ingestAnalysis = await call(env, '/api/pipeline/ingest', {
+    method: 'POST',
+    token: env.PIPELINE_TOKEN,
+    body: {
+      capsules: [
+        {
+          id: 'analysis_1',
+          kind: 'analysis',
+          title: 'Разбор: почему это важно',
+          text: 'A: Что произошло? B: В источнике говорится о важных изменениях. Подробнее — на портале Точка.бай.',
+          rubric: 'Разбор',
+          duration: 48,
+          voice: 'silero:aidar+silero:baya',
+          audioBase64: Buffer.from(audio).toString('base64'),
+          link: srcLink,
+          sources: [{ guid: srcLink, title: 'Тема', link: srcLink }],
+        },
+      ],
+    },
+  });
+  assert.equal(ingestAnalysis.res.status, 200);
+  assert.equal(ingestAnalysis.json.stored[0].kind, 'analysis');
+
+  // Analysis sources are not marked as seen, while the news capsule sources are.
+  const check = await call(env, '/api/pipeline/check', { method: 'POST', token: env.PIPELINE_TOKEN, body: { guids: [srcLink] } });
+  assert.deepEqual(check.json.new, []);
+  assert.equal(check.json.recentAnalysis.length, 1);
+  assert.equal(check.json.recentAnalysis[0].id, 'analysis_1');
+  assert.equal(check.json.config.analysis.format, 'dialogue');
+  assert.equal(check.json.config.analysis.frequency, 'hourly');
+  assert.deepEqual(check.json.config.analysis.slots, [40]);
+
+  // Analysis-only source remains new for the news pipeline.
+  const onlyAnalysisLink = 'https://tochka.by/articles/life/analysis-only/';
+  const ingest2 = await call(env, '/api/pipeline/ingest', {
+    method: 'POST',
+    token: env.PIPELINE_TOKEN,
+    body: {
+      capsules: [
+        {
+          id: 'analysis_2',
+          kind: 'analysis',
+          title: 'Разбор: второй',
+          text: 'A: Тема. B: Подробности по источнику.',
+          duration: 40,
+          audioBase64: Buffer.from(audio).toString('base64'),
+          sources: [{ guid: onlyAnalysisLink, title: 'Второй', link: onlyAnalysisLink }],
+        },
+      ],
+    },
+  });
+  assert.equal(ingest2.res.status, 200);
+  const check2 = await call(env, '/api/pipeline/check', { method: 'POST', token: env.PIPELINE_TOKEN, body: { guids: [onlyAnalysisLink] } });
+  assert.deepEqual(check2.json.new, [onlyAnalysisLink]);
+
+  // Admin switches analysis to monologue twice an hour.
+  const setRes = await call(env, '/api/admin/analysis', {
+    method: 'POST',
+    token: env.ADMIN_TOKEN,
+    body: { format: 'monologue', frequency: 'twice', dispatch: false },
+  });
+  assert.equal(setRes.res.status, 200);
+  assert.equal(setRes.json.analysis.format, 'monologue');
+  assert.equal(setRes.json.analysis.frequency, 'twice');
+  assert.deepEqual(setRes.json.analysis.slots, [20, 50]);
+  assert.equal(setRes.json.dispatch, null);
+  const status = await call(env, '/api/admin/status', { token: env.ADMIN_TOKEN });
+  assert.equal(status.json.settings.analysis.format, 'monologue');
+  assert.equal(status.json.settings.analysis.frequency, 'twice');
+  assert.equal(status.json.queues.capsules.analysis, 2);
+  const analysisRecent = status.json.queues.capsules.recent.find((c) => c.kind === 'analysis');
+  assert.ok(analysisRecent && analysisRecent.text.includes('Что произошло'));
+
+  // Rebuild puts analysis capsules into :20/:50 and never repeats adjacent analysis.
+  await withFetch(notFound, async () => {
+    await rebuildSchedule(env.DB, env, { now: base, horizonSec: 3600, source: 'test' });
+  });
+  const row20 = env.DB.prepare('SELECT payload FROM segments WHERE id = ?').bind(`seg_${base + 1200}`).first();
+  const row50 = env.DB.prepare('SELECT payload FROM segments WHERE id = ?').bind(`seg_${base + 3000}`).first();
+  const p20 = JSON.parse(row20.payload);
+  const p50 = JSON.parse(row50.payload);
+  assert.equal(p20.slot, 'analysis');
+  assert.equal(p20.items[0].capsuleKind, 'analysis');
+  assert.equal(p50.slot, 'analysis');
+  assert.equal(p50.items[0].capsuleKind, 'analysis');
+  assert.notEqual(p20.items[0].capsuleId, p50.items[0].capsuleId);
+  assert.ok(p20.items[0].subtitle.includes('ИИ'));
+
+  // Invalid values are rejected.
+  const bad = await call(env, '/api/admin/analysis', { method: 'POST', token: env.ADMIN_TOKEN, body: { frequency: 'always' } });
+  assert.equal(bad.res.status, 400);
+
+  // Credits endpoint lists licensed tracks with attribution fields.
+  const manifest = makeManifest(3);
+  const pub = await call(env, '/api/pipeline/music', { method: 'POST', token: env.PIPELINE_TOKEN, body: { manifest } });
+  assert.equal(pub.res.status, 200);
+  const credits = await call(env, '/api/credits');
+  assert.equal(credits.res.status, 200);
+  assert.equal(credits.json.tracks.length, 3);
+  assert.equal(credits.json.tracks[0].artist, 'Артист 0');
+  assert.equal(credits.json.tracks[0].license, 'CC BY 4.0');
+  assert.equal(credits.json.tracks[0].licenseUrl, 'https://creativecommons.org/licenses/by/4.0/');
+  assert.ok(credits.json.licenses.speech.includes('Silero'));
+  assert.ok(credits.json.licenses.analysis.includes('ИИ'));
 });

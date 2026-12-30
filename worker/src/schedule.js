@@ -6,6 +6,7 @@
 import {
   DAYPARTS,
   SEGMENT_SEC,
+  analysisSlotsFor,
   daypartFor,
   round3,
   segmentStartSec,
@@ -21,7 +22,7 @@ import {
   musicTrackAudioUrl,
 } from './manifest.js';
 
-const SPEECH_KINDS = new Set(['digest', 'main']);
+const SPEECH_KINDS = new Set(['digest', 'main', 'analysis']);
 
 /** Stable 32-bit FNV-1a hash. */
 export function hashString(str) {
@@ -66,15 +67,71 @@ function safeHttpUrl(value) {
   return null;
 }
 
-function chooseTrack(tracks, preferred, used, seed) {
-  const prefUnused = preferred.filter((t) => !used.has(t.id));
-  if (prefUnused.length) return seededShuffle(prefUnused, seed)[0];
-  const anyUnused = tracks.filter((t) => !used.has(t.id));
-  if (anyUnused.length) return seededShuffle(anyUnused, seed)[0];
-  // Small library: start a new round.
-  used.clear();
-  const pool = preferred.length ? preferred : tracks;
-  return seededShuffle(pool, seed)[0];
+/**
+ * Stateful crossing-segment rotation deck. A rebuild reconstructs the current round
+ * from the tracks that have already aired, so future segments never repeat a track
+ * until the whole library has been played, regardless of ten-minute segment seeds.
+ */
+export function createMusicRotation(tracks, { seed = 'deck', history = [] } = {}) {
+  const safeTracks = Array.isArray(tracks) ? tracks.filter((t) => t && t.id) : [];
+  const known = new Set(safeTracks.map((t) => t.id));
+  const played = new Set();
+  let lastId = null;
+  let lastArtist = null;
+  for (const row of history || []) {
+    const id = row && row.id ? String(row.id) : '';
+    if (!id || !known.has(id)) continue;
+    if (played.has(id)) played.clear(); // a repeated track starts a new round
+    played.add(id);
+    lastId = id;
+    lastArtist = row.artist ? String(row.artist) : lastArtist;
+  }
+  if (played.size >= safeTracks.length && safeTracks.length > 1) played.clear();
+  return {
+    tracks: safeTracks,
+    seed,
+    round: 0,
+    order: seededShuffle(safeTracks, `${seed}:0`),
+    played,
+    lastId,
+    lastArtist,
+  };
+}
+
+/**
+ * Picks the next track from the shared rotation deck.
+ * Within the next few deck positions it prefers the current daypart, but never
+ * narrows the library to one daypart (soft preference).
+ */
+export function pickNextTrack(rotation, daypart) {
+  if (!rotation || !rotation.tracks.length) return null;
+  const total = rotation.tracks.length;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const look = rotation.order.slice(0, Math.min(24, rotation.order.length));
+    const eligible = look.filter((t) => !rotation.played.has(t.id) && (t.id !== rotation.lastId || total === 1));
+    if (eligible.length) {
+      const strictArtist = eligible.find(
+        (t) => t.daypart === daypart && !(rotation.lastArtist && t.artist && t.artist === rotation.lastArtist),
+      );
+      const byDaypart = eligible.find((t) => t.daypart === daypart);
+      const pick = strictArtist || byDaypart || eligible.find((t) => !(rotation.lastArtist && t.artist && t.artist === rotation.lastArtist)) || eligible[0];
+      rotation.order = rotation.order.filter((t) => t.id !== pick.id);
+      rotation.played.add(pick.id);
+      rotation.lastId = pick.id;
+      if (pick.artist) rotation.lastArtist = pick.artist;
+      return pick;
+    }
+    const remaining = rotation.order.filter((t) => !rotation.played.has(t.id) && (t.id !== rotation.lastId || total === 1));
+    if (remaining.length) {
+      rotation.order = remaining;
+      continue;
+    }
+    // Whole library has played: start a new round with a fresh deterministic shuffle.
+    rotation.played.clear();
+    rotation.round += 1;
+    rotation.order = seededShuffle(rotation.tracks, `${rotation.seed}:${rotation.round}`);
+  }
+  return null;
 }
 
 /**
@@ -88,6 +145,7 @@ export function buildMusicGap({
   manifest,
   assetsBase,
   seedKey = 'gap',
+  rotation = null,
 }) {
   const tracks = Array.isArray(manifest?.tracks) ? manifest.tracks : [];
   const remainingTotal = round3(gapEnd - gapStart);
@@ -106,37 +164,42 @@ export function buildMusicGap({
         fileDuration: FALLBACK_LOOP_DURATION,
         loop: true,
         daypart,
-        isAi: true,
         fadeOutSec: 0,
       },
     ];
   }
 
-  const preferred = tracks.filter((t) => t.daypart === daypart);
-  const used = new Set();
+  const state = rotation || createMusicRotation(tracks, { seed: `gap:${seedKey}:${Math.round(gapStart)}` });
   const items = [];
   let cursor = round3(gapStart);
   let remaining = remainingTotal;
   let guard = 0;
 
   while (remaining > 0.02 && guard++ < 200) {
-    const pick = chooseTrack(tracks, preferred, used, `${seedKey}:${Math.round(gapStart)}:${guard}:${Math.round(remaining)}`);
+    const pick = pickNextTrack(state, daypart);
     if (!pick) break;
-    used.add(pick.id);
     const dur = round3(Math.min(remaining, pick.duration));
     const isLast = remaining - dur <= 0.05;
+    const subtitle = pick.artist
+      ? `${pick.artist} • ${DAYPARTS[daypart]?.short || 'Музыка'}`
+      : DAYPARTS[daypart]?.title || 'Музыка';
     const item = {
       id: `m_${pick.id}_${Math.round(cursor * 100)}`,
       kind: 'music',
+      trackId: pick.id,
       title: pick.title,
-      subtitle: `${DAYPARTS[daypart]?.title || 'Музыка'} • AI-музыка`,
+      artist: pick.artist || '',
+      subtitle,
       url: musicTrackAudioUrl(assetsBase, pick.id),
       startSec: cursor,
       duration: dur,
       fileDuration: pick.duration,
       daypart: pick.daypart || daypart,
       bpm: pick.bpm ?? null,
-      isAi: true,
+      license: pick.license || '',
+      licenseUrl: pick.licenseUrl || null,
+      source: pick.source || 'Jamendo',
+      sourceUrl: pick.sourceUrl || null,
       fadeOutSec: isLast ? 0.8 : 0,
     };
     if (pick.duration - dur > 0.15) item.clipped = true;
@@ -163,7 +226,6 @@ export function buildMusicGap({
         fileDuration: FALLBACK_LOOP_DURATION,
         loop: true,
         daypart,
-        isAi: true,
         fadeOutSec: 0,
       });
     }
@@ -179,29 +241,43 @@ function speechItem(capsule, startSec) {
     capsuleId: capsule.id,
     capsuleKind: kind,
     title: String(capsule.title || 'Новости Точки'),
-    subtitle: kind === 'digest' ? 'Дайджест новостей • Точка.by' : 'Главная тема • Точка.by',
+    subtitle:
+      kind === 'digest'
+        ? 'Дайджест новостей • Точка.by'
+        : kind === 'analysis'
+          ? 'Разбор по материалам Точки.бай • подготовлен с помощью ИИ'
+          : 'Главная тема • Точка.by',
     url: capsuleAudioUrl(capsule.id),
     startSec: round3(startSec),
     duration: round3(capsule.duration),
     link: safeHttpUrl(capsule.link),
     rubric: capsule.rubric || null,
-    isAi: false,
     fadeOutSec: 0,
   };
 }
 
 /** Payload for a regular wall-clock segment. */
-export function buildRegularSegmentPayload({ startSec, capsule = null, manifest, assetsBase }) {
+export function buildRegularSegmentPayload({
+  startSec,
+  capsule = null,
+  manifest,
+  assetsBase,
+  rotation = null,
+  analysisSlots = [40],
+  slotKind = undefined,
+}) {
   const daypart = daypartFor(startSec);
-  const slot = slotKindFor(startSec);
+  const intended = slotKind === undefined ? slotKindFor(startSec, analysisSlots) : slotKind;
   const items = [];
   let cursor = 0;
+  let actualSlot = 'music';
 
-  if (slot && capsule && capsule.kind === slot) {
+  if (intended && capsule && capsule.kind === intended) {
     const dur = Math.min(Math.max(Number(capsule.duration) || 0, 1), SEGMENT_SEC - 5);
     if (dur > 1) {
       items.push(speechItem({ ...capsule, duration: dur }, 0));
       cursor = round3(dur);
+      actualSlot = intended;
     }
   }
 
@@ -212,7 +288,8 @@ export function buildRegularSegmentPayload({ startSec, capsule = null, manifest,
       daypart,
       manifest,
       assetsBase,
-      seedKey: `seg:${startSec}:${slot || 'music'}`,
+      seedKey: `seg:${startSec}:${actualSlot}`,
+      rotation,
     }),
   );
 
@@ -226,7 +303,7 @@ export function buildRegularSegmentPayload({ startSec, capsule = null, manifest,
     }
   }
 
-  return { version: 1, daypart, slot: slot || 'music', items };
+  return { version: 1, daypart, slot: actualSlot, items };
 }
 
 /** Launch block: a short jingle + loop, played after pressing «Запустить эфир». */
@@ -250,7 +327,6 @@ export function buildLaunchSegment({ startSec, assetsBase }) {
           startSec: 0,
           duration: LAUNCH_JINGLE_DURATION,
           fileDuration: LAUNCH_JINGLE_DURATION,
-          isAi: false,
           fadeOutSec: 0,
         },
         {
@@ -264,7 +340,6 @@ export function buildLaunchSegment({ startSec, assetsBase }) {
           fileDuration: FALLBACK_LOOP_DURATION,
           loop: true,
           daypart: daypartFor(startSec),
-          isAi: true,
           fadeOutSec: 0,
         },
       ],
@@ -308,7 +383,33 @@ export function extractSpeech(payload) {
   const items = Array.isArray(parsed?.items) ? parsed.items : [];
   return items
     .filter((it) => it && it.kind === 'speech' && it.capsuleId)
-    .map((it) => ({ id: it.capsuleId, kind: it.capsuleKind || (String(it.id || '').includes('digest') ? 'digest' : 'main') }));
+    .map((it) => ({
+      id: it.capsuleId,
+      kind: SPEECH_KINDS.has(it.capsuleKind)
+        ? it.capsuleKind
+        : String(it.id || '').includes('digest')
+          ? 'digest'
+          : String(it.id || '').includes('analysis')
+            ? 'analysis'
+            : 'main',
+    }));
+}
+
+/** Music track ids in chronological order contained in an aired segment payload. */
+export function extractMusic(payload) {
+  const parsed = parsePayload(payload);
+  const items = Array.isArray(parsed?.items) ? parsed.items : [];
+  const out = [];
+  for (const it of items) {
+    if (!it || it.kind !== 'music' || it.loop) continue;
+    let id = it.trackId ? String(it.trackId) : '';
+    if (!id) {
+      const m = /^m_(.+)_\d+$/.exec(String(it.id || ''));
+      if (m) id = m[1];
+    }
+    if (id) out.push({ id, artist: it.artist ? String(it.artist) : null });
+  }
+  return out;
 }
 
 /**
@@ -316,14 +417,16 @@ export function extractSpeech(payload) {
  * - Recent already-aired capsules (recentRows) seed usage counts so a rebuild never
  *   puts the same fresh story back-to-back.
  * - Least-used capsule wins; ties go to the newest capsule.
+ * - Analysis slots use an analysis capsule when available, otherwise fall back to main.
  */
-export function assignCapsules(segmentStarts, capsules, recentRows = []) {
+export function assignCapsules(segmentStarts, capsules, recentRows = [], opts = {}) {
+  const analysisSlots = Array.isArray(opts.analysisSlots) ? opts.analysisSlots : analysisSlotsFor(opts.settings || {});
   const eligible = (capsules || []).filter(
     (c) => c && c.id && SPEECH_KINDS.has(c.kind) && Number(c.active ?? 1) !== 0 && Number(c.duration) > 1,
   );
 
-  const usage = { digest: new Map(), main: new Map() };
-  const last = { digest: null, main: null };
+  const usage = { digest: new Map(), main: new Map(), analysis: new Map() };
+  const last = { digest: null, main: null, analysis: null };
   const bump = (id, kind) => {
     if (!SPEECH_KINDS.has(kind)) return;
     usage[kind].set(id, (usage[kind].get(id) || 0) + 1);
@@ -340,9 +443,13 @@ export function assignCapsules(segmentStarts, capsules, recentRows = []) {
   const assigned = new Map();
   const sortedStarts = segmentStarts.slice().sort((a, b) => a - b);
   for (const start of sortedStarts) {
-    const kind = slotKindFor(start);
+    let kind = slotKindFor(start, analysisSlots);
     if (!kind) continue;
-    const candidates = eligible.filter((c) => c.kind === kind);
+    let candidates = eligible.filter((c) => c.kind === kind);
+    if (!candidates.length && kind === 'analysis') {
+      kind = 'main';
+      candidates = eligible.filter((c) => c.kind === 'main');
+    }
     if (!candidates.length) continue;
     const counts = usage[kind];
     const sorted = candidates.slice().sort((a, b) => {
@@ -368,25 +475,61 @@ export function assignCapsules(segmentStarts, capsules, recentRows = []) {
  * @param {object} opts
  * @param {number} opts.now epoch seconds
  * @param {number} opts.horizonSec how far ahead to build (seconds)
- * @param {Array}  opts.recentRows D1 segment rows from the last ~2 hours (incl. current if exists)
+ * @param {Array}  opts.recentRows D1 segment rows from the last ~72h (aired + current)
  * @param {boolean} opts.currentExists whether the regular segment for the current ten-minute span exists
  * @param {Array}  opts.capsules capsule rows
  * @param {object} opts.manifest normalized music manifest
  * @param {string} opts.assetsBase public static base URL
+ * @param {object} opts.settings Worker settings (analysis_frequency, analysis_format)
  */
-export function planSchedule({ now, horizonSec, recentRows = [], currentExists = false, capsules = [], manifest, assetsBase }) {
+export function planSchedule({
+  now,
+  horizonSec,
+  recentRows = [],
+  currentExists = false,
+  capsules = [],
+  manifest,
+  assetsBase,
+  settings = {},
+}) {
   const curStart = segmentStartSec(now);
   const horizonEnd = now + horizonSec;
   const starts = [];
   if (!currentExists) starts.push(curStart);
   for (let s = curStart + SEGMENT_SEC; s < horizonEnd; s += SEGMENT_SEC) starts.push(s);
 
+  const analysisSlots = analysisSlotsFor(settings);
   const recent = (recentRows || []).filter((r) => (r.kind || 'regular') === 'regular');
-  const assigned = assignCapsules(starts, capsules, recent);
+  const assigned = assignCapsules(starts, capsules, recent, { analysisSlots });
+
+  // Reconstruct the aired music history (oldest -> newest) so a rebuild continues
+  // the current rotation round instead of restarting a fresh shuffle.
+  const orderedRecent = recent
+    .slice()
+    .sort((a, b) => Number(a.starts_at ?? a.startsAt ?? 0) - Number(b.starts_at ?? b.startsAt ?? 0));
+  const history = [];
+  for (const row of orderedRecent) {
+    const start = Number(row.starts_at ?? row.startsAt ?? 0);
+    if (start > now) continue;
+    history.push(...extractMusic(row.payload));
+  }
+  const tracks = Array.isArray(manifest?.tracks) ? manifest.tracks : [];
+  const rotation = createMusicRotation(tracks, {
+    seed: `deck:${Math.floor(curStart / 86400)}`,
+    history,
+  });
+
   const rows = [];
   for (const start of starts) {
     const capsule = assigned.get(start) || null;
-    const payload = buildRegularSegmentPayload({ startSec: start, capsule, manifest, assetsBase });
+    const payload = buildRegularSegmentPayload({
+      startSec: start,
+      capsule,
+      manifest,
+      assetsBase,
+      rotation,
+      slotKind: capsule ? capsule.kind : 'music',
+    });
     rows.push({
       id: `seg_${start}`,
       startsAt: start,
@@ -401,5 +544,6 @@ export function planSchedule({ now, horizonSec, recentRows = [], currentExists =
     keptCurrent: currentExists,
     horizonEnd,
     builtCount: rows.length,
+    analysisSlots,
   };
 }

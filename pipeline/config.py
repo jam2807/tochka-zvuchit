@@ -16,7 +16,6 @@ PUBLIC_DIR = REPO_ROOT / "public"
 MUSIC_DIR = PUBLIC_DIR / "media" / "music"
 FALLBACK_DIR = PUBLIC_DIR / "media" / "fallback"
 MANIFEST_PATH = PUBLIC_DIR / "music" / "manifest.json"
-ACESTEP_TEMPLATE_PATH = REPO_ROOT / "pipeline" / "acestep_payload.json"
 
 STATION_NAME = "Точка Звучит"
 STATION_TAGLINE = "Портал, который звучит"

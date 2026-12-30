@@ -1,34 +1,85 @@
-"""Музыкальный конвейер «Точка Звучит» на ACE-Step 1.5.
+"""Музыкальный конвейер «Точка Звучит» на Jamendo.
 
 Подкоманды:
-  python -m pipeline.music generate [--count N] [--dayparts all|morning,day,...]
-                                    [--auto-bootstrap] [--duration 150] [--salt S]
-                                    [--skip-generate] [--dry-run]
-  python -m pipeline.music publish
+  python -m pipeline.music ingest [--limit N] [--target N] [--manifest PATH] [--dry-run]
+  python -m pipeline.music publish [--skip-upload] [--manifest PATH]
 
-generate генерирует треки (FLAC -> AAC 96k stereo), проверяет QA и обновляет
-public/music/manifest.json. publish загружает недостающие аудиофайлы в KV Worker
-и только после этого публикует манифест (Worker пересобирает расписание).
+ingest ищет треки с лицензиями CC0 / CC-BY (скачивание разрешено автором),
+проверяет длительность, скачивает mp3, нормализует в AAC 96k stereo, проверяет QA
+и обновляет public/music/manifest.json. Аудио в Git не коммитится: файлы остаются
+в public/media/music только на машине/раннере до загрузки в KV Worker.
+
+publish загружает недостающие аудиофайлы в KV Worker и только после этого
+публикует манифест (Worker пересобирает расписание).
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
-import copy
+import html
 import json
 import os
-import shutil
+import re
 import sys
 import traceback
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import api, audio, config, prompts
+from . import api, audio, config
 
-DEFAULT_SPACES = "Kansasfan/Ace-Step-v1.5,Blursed/Ace-Step-v1.5"
-DEFAULT_DURATION = 150
+JAMENDO_API = "https://api.jamendo.com/v3.0/tracks/"
+DEFAULT_TARGET = 250
+MAX_LIBRARY_TRACKS = 280
+DEFAULT_LIMIT = 30
+MIN_DURATION = 90
+MAX_DURATION = 420
+MIN_DOWNLOAD_BYTES = 50_000
+
+# Жанровые запросы Jamendo по частям суток. Вокал разрешён (в том числе английский),
+# поэтому vocalinstrumental не ограничиваем.
+QUERY_PLAN: dict[str, list[str]] = {
+    "morning": ["pop", "indie", "folk", "acoustic", "classical", "soundtrack"],
+    "day": ["electronic", "rock", "indie", "soundtrack", "lofi", "world", "hiphop", "reggae"],
+    "evening": ["dance", "house", "funk", "soul", "blues", "rock", "synthwave"],
+    "attention": ["jazz", "lounge", "chillout", "downtempo", "ambient", "classical"],
+    "night": ["ambient", "chillout", "downtempo", "electronic", "classical"],
+}
+
+DAYPART_SHARE = {
+    "morning": 0.20,
+    "day": 0.28,
+    "evening": 0.20,
+    "attention": 0.20,
+    "night": 0.12,
+}
+
+SPEED_ENERGY = {
+    "verylow": 0.2,
+    "low": 0.35,
+    "medium": 0.55,
+    "high": 0.75,
+    "veryhigh": 0.9,
+}
+
+EXCLUDED_WORDS = (
+    "podcast",
+    "audiobook",
+    "audio book",
+    "spoken word",
+    "spokenword",
+    "karaoke",
+    "sample pack",
+    "sound effect",
+    "sound effects",
+    "white noise",
+    "asmr",
+    "hypnosis",
+    "ringtone",
+    "jingle",
+)
 
 
 def _configure_stdio() -> None:
@@ -51,15 +102,6 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _spaces() -> list[str]:
-    raw = os.environ.get("TZ_ACESTEP_SPACES", DEFAULT_SPACES)
-    return [s.strip() for s in raw.split(",") if s.strip()]
-
-
-def _hf_token() -> str | None:
-    return (os.environ.get("HF_TOKEN") or "").strip() or None
-
-
 def load_manifest(path: str | os.PathLike[str] | None = None) -> dict:
     p = Path(path) if path else config.MANIFEST_PATH
     if not p.is_file():
@@ -78,360 +120,442 @@ def load_manifest(path: str | os.PathLike[str] | None = None) -> dict:
 def save_manifest(manifest: dict, path: str | os.PathLike[str] | None = None) -> Path:
     p = Path(path) if path else config.MANIFEST_PATH
     p.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "version": 1,
+        "updatedAt": manifest.get("updatedAt") or _utc_now_iso(),
+        "tracks": list(manifest.get("tracks") or []),
+    }
     tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, p)
     return p
 
 
 # ---------------------------------------------------------------------------
-# ACE-Step generation
+# Лицензии и метаданные Jamendo
 # ---------------------------------------------------------------------------
 
 
-def build_acestep_payload(spec: dict, template: list | None = None) -> list:
-    """Заполняет проверенный 49-аргументный payload Space по описанию трека."""
-    if template is None:
-        template = json.loads(config.ACESTEP_TEMPLATE_PATH.read_text(encoding="utf-8"))
-    if not isinstance(template, list) or len(template) < 49:
-        raise RuntimeError("Шаблон pipeline/acestep_payload.json повреждён (ожидается 49 аргументов)")
-    payload = copy.deepcopy(template)
-    payload[0] = payload[0] or "acestep-v15-turbo"
-    payload[1] = "custom"
-    payload[2] = ""
-    payload[3] = "unknown"
-    payload[4] = spec["prompt"]
-    payload[5] = "[Instrumental]"
-    payload[6] = int(spec["bpm"])
-    payload[7] = spec["key"]
-    payload[8] = "4"
-    payload[10] = 8
-    payload[11] = 7
-    payload[12] = True
-    payload[13] = "-1"
-    payload[15] = int(spec["duration"])
-    payload[16] = 1
-    payload[30] = "flac"
-    return payload
+def parse_license(url: str) -> tuple[str, str] | None:
+    """Возвращает (подпись, нормализованный URL) только для CC0 и CC-BY.
 
-
-_AUDIO_EXTS = (".flac", ".wav", ".mp3", ".ogg", ".m4a")
-
-
-def _find_audio_in_result(obj: Any) -> str | None:
-    """Ищет в ответе gradio_client локальный путь или URL аудиофайла."""
-    if isinstance(obj, str):
-        s = obj.strip()
-        if not s:
-            return None
-        low = s.lower()
-        if low.startswith(("http://", "https://")):
-            base = low.split("?", 1)[0]
-            if base.endswith(_AUDIO_EXTS):
-                return s
-            return None
-        if low.endswith(_AUDIO_EXTS) and Path(s).is_file():
-            return s
+    NC / ND / SA и неизвестные лицензии отклоняются.
+    """
+    raw = (url or "").strip()
+    if not raw:
         return None
-    if isinstance(obj, dict):
-        for key in ("path", "name", "url", "value"):
-            if key in obj:
-                found = _find_audio_in_result(obj[key])
-                if found:
-                    return found
-        for value in obj.values():
-            found = _find_audio_in_result(value)
-            if found:
-                return found
+    low = raw.lower()
+    if "publicdomain/zero" in low:
+        return "CC0 1.0", "https://creativecommons.org/publicdomain/zero/1.0/"
+    m = re.search(r"creativecommons\.org/licenses/([a-z-]+)/(\d+\.\d+)", low)
+    if not m:
         return None
-    if isinstance(obj, (list, tuple)):
-        for item in obj:
-            found = _find_audio_in_result(item)
-            if found:
-                return found
+    kind, version = m.group(1), m.group(2)
+    if kind != "by":
         return None
+    return f"CC BY {version}", f"https://creativecommons.org/licenses/by/{version}/"
+
+
+def _clean_text(value: Any, limit: int = 200) -> str:
+    s = html.unescape(str(value or ""))
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:limit]
+
+
+def _track_id(jamendo_id: Any) -> str:
+    digits = re.sub(r"\D", "", str(jamendo_id or ""))
+    return f"jm_{digits}" if digits else ""
+
+
+def _is_licensed_track(track: dict) -> bool:
+    """Оставляет в библиотеке только лицензированные треки Jamendo."""
+    if not isinstance(track, dict):
+        return False
+    if str(track.get("source") or "") != "Jamendo":
+        return False
+    if parse_license(str(track.get("licenseUrl") or "")) is None:
+        return False
+    return bool(track.get("id") and track.get("file") and track.get("title"))
+
+
+def _has_excluded_words(*texts: Any) -> bool:
+    joined = " ".join(str(t or "").lower() for t in texts)
+    return any(word in joined for word in EXCLUDED_WORDS)
+
+
+def _valid_duration(value: Any) -> float | None:
+    try:
+        duration = float(value)
+    except (TypeError, ValueError):
+        return None
+    if MIN_DURATION <= duration <= MAX_DURATION:
+        return duration
     return None
 
 
-def _ensure_gradio():
-    try:
-        from gradio_client import Client  # type: ignore
-    except Exception as exc:
-        raise RuntimeError(
-            "Не установлен gradio_client. Установите: pip install -r pipeline/requirements.txt"
-        ) from exc
-    return Client
-
-
-def _generate_via_spaces(spec: dict, raw_path: Path, *, spaces: list[str], hf_token: str | None) -> dict:
-    """Пробует Space по очереди, сохраняет FLAC в raw_path. Возвращает сводку."""
-    Client = _ensure_gradio()
-    payload = build_acestep_payload(spec)
-    raw_path.parent.mkdir(parents=True, exist_ok=True)
-    errors: list[str] = []
-    for space in spaces:
-        client = None
-        try:
-            _log(f"  ACE-Step: {space} (seed={spec.get('seed')}, {spec['duration']} с, {spec['bpm']} BPM)")
-            client = Client(space, token=hf_token, verbose=False)
-            result = client.predict(*payload, api_name="/generation_wrapper")
-            found = _find_audio_in_result(result)
-            if not found:
-                raise RuntimeError("в ответе Space не найден аудиофайл")
-            if found.lower().startswith(("http://", "https://")):
-                data = api.http_get_bytes(found, timeout=300.0, attempts=2)
-                if len(data) < 20_000:
-                    raise RuntimeError(f"слишком маленький аудиофайл по URL ({len(data)} байт)")
-                tmp = raw_path.with_name(raw_path.name + ".part")
-                tmp.write_bytes(data)
-                os.replace(tmp, raw_path)
-            else:
-                tmp = raw_path.with_name(raw_path.name + ".part")
-                shutil.copyfile(found, tmp)
-                os.replace(tmp, raw_path)
-            info = audio.probe(raw_path)
-            if info["duration"] < 8.0:
-                raise RuntimeError(f"получен слишком короткий трек ({info['duration']:.1f} с)")
-            return {"space": space, "file": str(raw_path), "duration": info["duration"]}
-        except Exception as exc:  # noqa: BLE001 — пробуем следующий Space
-            errors.append(f"{space}: {type(exc).__name__}: {str(exc)[:220]}")
-            _log_err(f"  Space {space} не сработал: {type(exc).__name__}: {str(exc)[:220]}")
-            try:
-                if raw_path.exists() and raw_path.stat().st_size < 10_000:
-                    raw_path.unlink()
-            except OSError:
-                pass
-        finally:
-            if client is not None:
-                try:
-                    close = getattr(client, "close", None)
-                    if callable(close):
-                        close()
-                except Exception:
-                    pass
-    raise RuntimeError("ACE-Step недоступен: " + " | ".join(errors))
-
-
-def _track_entry(spec: dict, qa: dict, generated_at: str) -> dict:
+def _candidate_from_jamendo(item: dict, *, daypart: str, query_tag: str) -> dict | None:
+    """Превращает элемент ответа Jamendo в кандидата или возвращает None."""
+    if not isinstance(item, dict):
+        return None
+    if not item.get("audiodownload_allowed"):
+        return None
+    download_url = str(item.get("audiodownload") or "").strip()
+    if not download_url.startswith(("http://", "https://")):
+        return None
+    license_info = parse_license(str(item.get("license_ccurl") or ""))
+    if license_info is None:
+        return None
+    duration = _valid_duration(item.get("duration"))
+    if duration is None:
+        return None
+    title = _clean_text(item.get("name"), 160)
+    artist = _clean_text(item.get("artist_name"), 120)
+    if len(title) < 2 or len(artist) < 1:
+        return None
+    tid = _track_id(item.get("id"))
+    if not tid:
+        return None
+    musicinfo = item.get("musicinfo") if isinstance(item.get("musicinfo"), dict) else {}
+    tags = musicinfo.get("tags") if isinstance(musicinfo.get("tags"), dict) else {}
+    raw_genres = tags.get("genres") if isinstance(tags.get("genres"), list) else []
+    genres: list[str] = []
+    for g in [*raw_genres, query_tag]:
+        gg = _clean_text(g, 40).lower()
+        if gg and gg not in genres:
+            genres.append(gg)
+    if _has_excluded_words(title, artist, " ".join(str(x) for x in raw_genres), query_tag):
+        return None
+    license_label, license_url = license_info
+    jam_id = re.sub(r"\D", "", str(item.get("id") or "")) or str(item.get("id"))
+    source_url = str(item.get("shareurl") or "").strip()
+    if not source_url.startswith(("http://", "https://")):
+        source_url = f"https://www.jamendo.com/track/{jam_id}"
+    energy = SPEED_ENERGY.get(str(musicinfo.get("speed") or "").lower())
     return {
-        "id": spec["id"],
-        "title": spec["title"],
-        "subtitle": spec["subtitle"],
-        "file": f"{spec['id']}.m4a",
-        "duration": round(float(qa["duration"]), 3),
-        "bpm": int(spec["bpm"]),
-        "daypart": spec["daypart"],
-        "genres": list(spec["genres"]),
-        "energy": spec["energy"],
-        "lufs": qa.get("lufs"),
-        "generatedAt": generated_at,
-        "source": "ACE-Step 1.5",
-        "license": "AI-generated (ACE-Step 1.5, MIT)",
-        "prompt": spec["prompt"],
+        "id": tid,
+        "jamendoId": jam_id,
+        "title": title,
+        "artist": artist,
+        "album": _clean_text(item.get("album_name"), 160),
+        "duration": round(duration, 1),
+        "daypart": daypart,
+        "genres": genres[:6],
+        "energy": energy,
+        "source": "Jamendo",
+        "sourceUrl": source_url,
+        "license": license_label,
+        "licenseUrl": license_url,
+        "downloadUrl": download_url,
     }
 
 
-# ---------------------------------------------------------------------------
-# generate
-# ---------------------------------------------------------------------------
-
-
-def cmd_generate(args: argparse.Namespace) -> int:
-    manifest_path = Path(args.manifest) if args.manifest else config.MANIFEST_PATH
-    music_dir = config.MUSIC_DIR
-    raw_dir = config.cache_dir() / "music" / "raw"
-    manifest = load_manifest(manifest_path)
-    existing_tracks = [t for t in manifest.get("tracks", []) if isinstance(t, dict)]
-    real_tracks = [t for t in existing_tracks if not str(t.get("id", "")).startswith("demo_")]
-
-    day_iso = args.date or datetime.now(timezone.utc).date().isoformat()
-    count = args.count
-    duration = int(args.duration)
-    salt = args.salt if args.salt is not None else os.environ.get("TZ_MUSIC_SALT", "")
-
+def _jamendo_fetch(client_id: str, *, tag: str, daypart: str, limit: int = 100, offset: int = 0) -> list[dict]:
+    params = [
+        ("client_id", client_id),
+        ("format", "json"),
+        ("limit", str(max(1, min(200, int(limit))))),
+        ("offset", str(max(0, int(offset)))),
+        ("order", "popularity_total"),
+        ("tags", tag),
+        ("durationbetween", f"{MIN_DURATION}_{MAX_DURATION}"),
+        ("ccnc", "false"),
+        ("ccnd", "false"),
+        ("ccsa", "false"),
+        ("audioformat", "mp32"),
+        ("audiodlformat", "mp32"),
+        ("include", "musicinfo licenses stats"),
+    ]
+    url = JAMENDO_API + "?" + urllib.parse.urlencode(params)
+    # api.http_request не печатает query string (client_id остаётся в секрете).
+    _, raw, _ = api.http_request(url, method="GET", timeout=60.0, attempts=3)
     try:
-        specs = prompts.plan_tracks(
-            day_iso=day_iso,
-            count=count,
-            dayparts=args.dayparts,
-            duration=duration,
-            salt=salt,
-            auto_bootstrap=bool(args.auto_bootstrap),
-            existing_real_tracks=len(real_tracks),
-        )
-    except ValueError as exc:
-        _log_err(str(exc))
-        return 2
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise api.ApiError("Jamendo вернул не JSON") from None
+    headers = data.get("headers") if isinstance(data, dict) else None
+    if not isinstance(headers, dict) or headers.get("status") != "success":
+        message = (headers or {}).get("error_message") if isinstance(headers, dict) else "неожиданный ответ"
+        raise api.ApiError(f"Jamendo API: {str(message)[:200]}")
+    results = data.get("results")
+    out: list[dict] = []
+    for item in results if isinstance(results, list) else []:
+        cand = _candidate_from_jamendo(item, daypart=daypart, query_tag=tag)
+        if cand is not None:
+            out.append(cand)
+    return out
 
-    _log(f"План: {len(specs)} трек(ов), длительность {duration} с, дата {day_iso}, соль «{salt or '—'}»")
-    for spec in specs:
-        _log(f"  • {spec['id']} | {spec['daypart']} | {spec['title']} | {spec['bpm']} BPM | {spec['key']}")
+
+def discover_candidates(client_id: str, *, per_tag_limit: int = 100) -> dict[str, list[dict]]:
+    """Собирает кандидатов по жанровым запросам.
+
+    Один и тот же трек может попасть в очереди нескольких частей суток (например,
+    ambient подходит и для «Точки внимания», и для ночи). Дубликаты при выборе
+    отсекаются по jamendoId, поэтому библиотека не повторяется.
+    """
+    by_daypart: dict[str, list[dict]] = {dp: [] for dp in QUERY_PLAN}
+    for daypart, tags in QUERY_PLAN.items():
+        seen: set[str] = set()
+        for tag in tags:
+            try:
+                found = _jamendo_fetch(client_id, tag=tag, daypart=daypart, limit=per_tag_limit)
+            except Exception as exc:  # noqa: BLE001 — один жанр не должен ломать весь поиск
+                _log_err(f"  Jamendo «{tag}» ({daypart}): {type(exc).__name__}: {str(exc)[:180]}")
+                continue
+            added = 0
+            for cand in found:
+                key = cand["jamendoId"]
+                if key in seen:
+                    continue
+                seen.add(key)
+                by_daypart[daypart].append(cand)
+                added += 1
+            _log(f"  Jamendo «{tag}» → {daypart}: подходящих {len(found)}, новых {added}")
+    return by_daypart
+
+
+# ---------------------------------------------------------------------------
+# ingest
+# ---------------------------------------------------------------------------
+
+
+def _download_candidate(cand: dict, *, raw_dir: Path) -> Path:
+    raw_path = raw_dir / f"{cand['id']}.mp3"
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    data = api.http_get_bytes(cand["downloadUrl"], timeout=180.0, attempts=3)
+    if len(data) < MIN_DOWNLOAD_BYTES:
+        raise RuntimeError(f"слишком маленький аудиофайл ({len(data)} байт)")
+    tmp = raw_path.with_name(raw_path.name + ".part")
+    tmp.write_bytes(data)
+    os.replace(tmp, raw_path)
+    return raw_path
+
+
+def _track_entry(cand: dict, qa: dict, added_at: str) -> dict:
+    return {
+        "id": cand["id"],
+        "title": cand["title"],
+        "artist": cand["artist"],
+        "subtitle": cand["artist"],
+        "file": f"{cand['id']}.m4a",
+        "duration": round(float(qa["duration"]), 3),
+        "bpm": None,
+        "daypart": cand["daypart"],
+        "genres": cand["genres"],
+        "energy": cand["energy"],
+        "lufs": qa.get("lufs"),
+        "addedAt": added_at,
+        "source": "Jamendo",
+        "sourceUrl": cand["sourceUrl"],
+        "license": cand["license"],
+        "licenseUrl": cand["licenseUrl"],
+        "jamendoId": cand["jamendoId"],
+    }
+
+
+def _pick_next(
+    queues: dict[str, list[dict]],
+    *,
+    daypart_counts: dict[str, int],
+    artist_counts: dict[str, int],
+    target_total: int,
+    blocked_ids: set[str],
+    blocked_names: set[str],
+) -> dict | None:
+    """Выбирает следующего кандидата с учётом баланса частей суток и лимита на артиста."""
+    shares = {dp: max(0.0, target_total * DAYPART_SHARE.get(dp, 0.2) - daypart_counts.get(dp, 0)) for dp in queues}
+    for _ in range(sum(len(v) for v in queues.values()) + 1):
+        # часть суток с максимальным дефицитом, где ещё есть кандидаты
+        order = sorted((dp for dp, q in queues.items() if q), key=lambda dp: (-shares.get(dp, 0.0), dp))
+        if not order:
+            return None
+        chosen = None
+        for dp in order:
+            q = queues[dp]
+            while q:
+                cand = q.pop(0)
+                if cand["id"] in blocked_ids or cand["jamendoId"] in blocked_ids:
+                    continue
+                name_key = f"{cand['artist'].lower()} — {cand['title'].lower()}"
+                if name_key in blocked_names:
+                    continue
+                if artist_counts.get(cand["artist"].lower(), 0) >= 2:
+                    continue
+                chosen = cand
+                break
+            if chosen is not None:
+                break
+        if chosen is None:
+            return None
+        return chosen
+    return None
+
+
+def cmd_ingest(args: argparse.Namespace) -> int:
+    client_id = config.env("JAMENDO_CLIENT_ID")
+    if not client_id:
+        _log_err("Не задан JAMENDO_CLIENT_ID (GitHub Secrets → Actions).")
+        return 2
+    manifest_path = Path(args.manifest) if args.manifest else config.MANIFEST_PATH
+    manifest = load_manifest(manifest_path)
+    raw_tracks = [t for t in manifest.get("tracks", []) if isinstance(t, dict)]
+    existing = [t for t in raw_tracks if _is_licensed_track(t)]
+    removed_legacy = len(raw_tracks) - len(existing)
+    target = max(1, min(int(args.target), MAX_LIBRARY_TRACKS))
+    limit = max(1, min(int(args.limit), MAX_LIBRARY_TRACKS))
+    if len(existing) >= target:
+        _log(f"В библиотеке уже {len(existing)} лицензионных треков (цель {target}) — пополнение не требуется.")
+        if removed_legacy:
+            manifest["tracks"] = existing
+            manifest["updatedAt"] = _utc_now_iso()
+            save_manifest(manifest, manifest_path)
+            _log(f"Удалены нелицензионные/старые треки: {removed_legacy}")
+        return 0
+
+    _log(
+        f"Библиотека: лицензированных треков {len(existing)}, цель {target}, "
+        f"добавить за запуск до {limit}; устаревших/AI-треков будет удалено: {removed_legacy}"
+    )
+    by_daypart = discover_candidates(client_id, per_tag_limit=int(args.per_tag_limit))
+    total_found = sum(len(v) for v in by_daypart.values())
+    _log(f"Кандидатов после фильтра лицензий/длительности/скачивания: {total_found}")
+    if total_found == 0:
+        _log_err("Jamendo не вернул подходящих кандидатов.")
+        return 1
+
+    daypart_counts: dict[str, int] = {}
+    artist_counts: dict[str, int] = {}
+    blocked_ids: set[str] = set()
+    blocked_names: set[str] = set()
+    for t in existing:
+        dp = str(t.get("daypart") or "day")
+        daypart_counts[dp] = daypart_counts.get(dp, 0) + 1
+        artist = str(t.get("artist") or "").strip().lower()
+        if artist:
+            artist_counts[artist] = artist_counts.get(artist, 0) + 1
+        if t.get("id"):
+            blocked_ids.add(str(t["id"]))
+        if t.get("jamendoId"):
+            blocked_ids.add(str(t["jamendoId"]))
+        blocked_names.add(f"{artist} — {str(t.get('title') or '').strip().lower()}")
 
     if args.dry_run:
-        for spec in specs:
-            _log(f"    промпт: {spec['prompt']}")
-        _log("Dry-run: генерация и запись манифеста не выполнялись.")
+        _log("Dry-run: показываю первых кандидатов без скачивания.")
+        for dp, items in by_daypart.items():
+            for c in items[:3]:
+                _log(f"  [{dp}] {c['artist']} — {c['title']} ({c['duration']} с, {c['license']})")
+        _log("Dry-run: изменения не вносились.")
         return 0
 
-    # Идемпотентность: уже опубликованный трек с тем же id не перегенерируем и
-    # не перезаписываем (аудио в KV и CDN кэшируется как immutable).
-    existing_by_id = {str(t.get("id")): t for t in existing_tracks}
-    skipped: list[dict] = []
-    pending_specs: list[dict] = []
-    for spec in specs:
-        old = existing_by_id.get(spec["id"])
-        old_file = music_dir / f"{spec['id']}.m4a"
-        if old and old_file.is_file() and old_file.stat().st_size >= 12000:
-            skipped.append(
-                {
-                    "id": spec["id"],
-                    "daypart": spec["daypart"],
-                    "title": spec["title"],
-                    "reason": "already_in_library",
-                }
-            )
-            _log(f"  Уже в библиотеке: {spec['id']} — пропускаю (для нового трека задайте другой --salt)")
-        else:
-            pending_specs.append(spec)
-
-    if not pending_specs:
-        _log("Все запланированные треки уже есть в библиотеке — генерация не требуется.")
-        last_path = config.cache_dir() / "music" / "last_generation.json"
-        last_path.parent.mkdir(parents=True, exist_ok=True)
-        last_path.write_text(
-            json.dumps(
-                {
-                    "at": _utc_now_iso(),
-                    "dayIso": day_iso,
-                    "salt": salt,
-                    "requested": len(specs),
-                    "generated": [],
-                    "skipped": skipped,
-                    "failures": [],
-                    "manifestUpdatedAt": manifest.get("updatedAt"),
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        return 0
-
-    if not args.skip_generate:
-        _ensure_gradio()  # падаем сразу с понятной ошибкой, если пакета нет
-        spaces = _spaces()
-        if not spaces:
-            _log_err("Список Space пуст (TZ_ACESTEP_SPACES)")
-            return 2
-        _log(f"ACE-Step Space: {', '.join(spaces)}; HF-токен: {'есть' if _hf_token() else 'нет (анонимно)'}")
-    else:
-        spaces = []
-        _log("Режим --skip-generate: беру готовые FLAC из кэша.")
-
+    music_dir = config.MUSIC_DIR
+    raw_dir = config.cache_dir() / "music" / "raw"
     music_dir.mkdir(parents=True, exist_ok=True)
-    hf_token = _hf_token()
-    generated: list[dict] = []
-    failures: list[dict] = []
-    report: list[dict] = []
 
-    for spec in pending_specs:
-        raw_path = raw_dir / f"{spec['id']}.flac"
-        out_path = music_dir / f"{spec['id']}.m4a"
+    new_entries: list[dict] = []
+    failures: list[dict] = []
+    skipped_artist = 0
+    guard = 0
+    while len(new_entries) < limit and len(existing) + len(new_entries) < target and guard < limit * 8 + 50:
+        guard += 1
+        cand = _pick_next(
+            by_daypart,
+            daypart_counts=daypart_counts,
+            artist_counts=artist_counts,
+            target_total=target,
+            blocked_ids=blocked_ids,
+            blocked_names=blocked_names,
+        )
+        if cand is None:
+            break
+        blocked_ids.add(cand["id"])
+        blocked_names.add(f"{cand['artist'].lower()} — {cand['title'].lower()}")
+        out_path = music_dir / f"{cand['id']}.m4a"
+        raw_path: Path | None = None
         try:
-            if args.skip_generate:
-                if not raw_path.is_file() or raw_path.stat().st_size < 20_000:
-                    raise RuntimeError(f"нет готового FLAC: {raw_path}")
-                gen_info: dict[str, Any] = {"space": "skip-generate", "file": str(raw_path)}
-            else:
-                if raw_path.exists():
-                    try:
-                        raw_path.unlink()
-                    except OSError:
-                        pass
-                gen_info = _generate_via_spaces(spec, raw_path, spaces=spaces, hf_token=hf_token)
-            _log(f"  Транскодирую {spec['id']} -> AAC 96k stereo…")
+            _log(f"  [{cand['daypart']}] {cand['artist']} — {cand['title']} ({cand['duration']} с, {cand['license']})")
+            raw_path = _download_candidate(cand, raw_dir=raw_dir)
             audio.transcode_music(raw_path, out_path, target_lufs=-16.0, target_tp=-1.5)
-            qa = audio.qa_music(out_path, min_duration=30.0, max_duration=600.0, target_lufs=-16.0)
-            generated_at = _utc_now_iso()
-            entry = _track_entry(spec, qa, generated_at)
-            generated.append(entry)
-            report.append(
-                {
-                    "id": spec["id"],
-                    "daypart": spec["daypart"],
-                    "title": spec["title"],
-                    "space": gen_info.get("space"),
-                    "duration": entry["duration"],
-                    "bpm": entry["bpm"],
-                    "lufs": entry["lufs"],
-                    "bytes": out_path.stat().st_size,
-                }
-            )
-            _log(
-                f"  Готово: {entry['file']} ({entry['duration']:.1f} с, {entry['lufs']} LUFS, "
-                f"{out_path.stat().st_size} байт)"
-            )
-        except Exception as exc:  # noqa: BLE001 — один трек не должен валить весь батч
-            reason = f"{type(exc).__name__}: {str(exc)[:300]}"
-            failures.append({"id": spec["id"], "daypart": spec["daypart"], "title": spec["title"], "error": reason})
-            _log_err(f"  Не удалось: {spec['id']} — {reason}")
+            qa = audio.qa_music(out_path, min_duration=MIN_DURATION - 8, max_duration=MAX_DURATION + 8, target_lufs=-16.0)
+            entry = _track_entry(cand, qa, _utc_now_iso())
+            new_entries.append(entry)
+            daypart_counts[cand["daypart"]] = daypart_counts.get(cand["daypart"], 0) + 1
+            key = cand["artist"].lower()
+            artist_counts[key] = artist_counts.get(key, 0) + 1
+            _log(f"    готово: {entry['id']} ({entry['duration']:.1f} с, {qa.get('lufs')} LUFS, {out_path.stat().st_size} байт)")
+        except Exception as exc:  # noqa: BLE001 — один трек не валит весь батч
+            reason = f"{type(exc).__name__}: {str(exc)[:260]}"
+            failures.append({"id": cand["id"], "title": cand["title"], "artist": cand["artist"], "error": reason})
+            _log_err(f"    пропуск {cand['id']}: {reason}")
             try:
                 if out_path.exists():
                     out_path.unlink()
             except OSError:
                 pass
+        finally:
+            if raw_path is not None:
+                try:
+                    raw_path.unlink()
+                except OSError:
+                    pass
 
-    if generated:
+    if new_entries:
         now_iso = _utc_now_iso()
-        # Обновляем/добавляем треки по id, сохраняя порядок старых.
-        by_id = {t["id"]: t for t in generated}
-        replaced = set()
-        new_tracks: list[dict] = []
-        for old in existing_tracks:
-            oid = str(old.get("id"))
-            if oid in by_id and oid not in replaced:
-                new_tracks.append(by_id[oid])
-                replaced.add(oid)
-            else:
-                new_tracks.append(old)
-        for entry in generated:
-            if entry["id"] not in replaced:
-                new_tracks.append(entry)
         manifest["version"] = 1
         manifest["updatedAt"] = now_iso
-        manifest["tracks"] = new_tracks
+        manifest["tracks"] = existing + new_entries
         save_manifest(manifest, manifest_path)
-        _log(f"Манифест обновлён: {manifest_path} (треков: {len(new_tracks)}, новых: {len(generated)})")
-    else:
-        _log_err("Ни один из новых треков не сгенерирован — манифест не изменён.")
+        _log(
+            f"Манифест обновлён: {manifest_path}; лицензионных треков {len(manifest['tracks'])} "
+            f"(+{len(new_entries)}, удалено старых: {removed_legacy})"
+        )
+    elif removed_legacy and existing:
+        # Если новых нет, но в манифесте остались только старые AI-треки — не публикуем пустоту.
+        _log_err("Новые треки не добавлены — манифест не изменён (старые треки сохранены до первой удачной загрузки).")
 
-    last_path = config.cache_dir() / "music" / "last_generation.json"
+    last_path = config.cache_dir() / "music" / "last_ingest.json"
     last_path.parent.mkdir(parents=True, exist_ok=True)
-    last_info = {
-        "at": _utc_now_iso(),
-        "dayIso": day_iso,
-        "salt": salt,
-        "requested": len(specs),
-        "pending": len(pending_specs),
-        "generated": report,
-        "skipped": skipped,
-        "failures": failures,
-        "manifestUpdatedAt": manifest.get("updatedAt"),
-    }
-    last_path.write_text(json.dumps(last_info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    last_path.write_text(
+        json.dumps(
+            {
+                "at": _utc_now_iso(),
+                "target": target,
+                "limit": limit,
+                "existing": len(existing),
+                "added": len(new_entries),
+                "removedLegacy": removed_legacy,
+                "total": len(existing) + len(new_entries),
+                "failures": failures,
+                "entries": [
+                    {"id": e["id"], "artist": e["artist"], "title": e["title"], "daypart": e["daypart"], "license": e["license"]}
+                    for e in new_entries
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
-    if failures:
-        try:
-            api.report(
-                f"Музыка: сгенерировано {len(generated)} из {len(pending_specs)} новых треков; пропущено уже готовых: {len(skipped)}; ошибок: {len(failures)}",
-                source="music",
-                level="warn" if generated else "error",
-                data={"generated": report, "skipped": len(skipped), "failures": failures},
-            )
-        except Exception:
-            pass
-    if not generated:
+    try:
+        api.report(
+            f"Музыка: добавлено {len(new_entries)} лицензионных треков (всего {len(existing) + len(new_entries)} из цели {target})"
+            + (f"; ошибок {len(failures)}" if failures else ""),
+            source="music",
+            level="warn" if failures and not new_entries else "info",
+            data={
+                "added": len(new_entries),
+                "existing": len(existing),
+                "total": len(existing) + len(new_entries),
+                "target": target,
+                "failures": len(failures),
+            },
+        )
+    except Exception:
+        pass
+
+    if not new_entries:
+        _log_err("Не удалось добавить ни одного трека с Jamendo.")
         return 1
     return 0
 
@@ -535,17 +659,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m pipeline.music", description="Музыкальный конвейер «Точка Звучит»")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    gen = sub.add_parser("generate", help="сгенерировать треки и обновить локальный манифест")
-    gen.add_argument("--count", type=int, default=None, help="сколько треков сгенерировать")
-    gen.add_argument("--dayparts", default=None, help="all или список через запятую: morning,day,evening,attention,night")
-    gen.add_argument("--duration", type=int, default=DEFAULT_DURATION, help="длительность трека в секундах (30..600)")
-    gen.add_argument("--salt", default=None, help="соль для уникальности плана (по умолчанию TZ_MUSIC_SALT)")
-    gen.add_argument("--date", default=None, help="дата плана YYYY-MM-DD (по умолчанию сегодня UTC)")
-    gen.add_argument("--auto-bootstrap", action="store_true", help="при малой библиотеке сделать по 2 трека на все части суток")
-    gen.add_argument("--skip-generate", action="store_true", help="не обращаться к Space, взять готовые FLAC из кэша")
-    gen.add_argument("--dry-run", action="store_true", help="только показать план и промпты")
-    _add_manifest_arg(gen)
-    gen.set_defaults(func=cmd_generate)
+    ing = sub.add_parser("ingest", help="набрать лицензированные треки из Jamendo и обновить локальный манифест")
+    ing.add_argument("--limit", type=int, default=DEFAULT_LIMIT, help="сколько треков добавить за запуск")
+    ing.add_argument("--target", type=int, default=DEFAULT_TARGET, help="целевой размер библиотеки")
+    ing.add_argument("--per-tag-limit", type=int, default=100, help="сколько результатов запрашивать на жанр")
+    ing.add_argument("--dry-run", action="store_true", help="только показать кандидатов, без скачивания")
+    _add_manifest_arg(ing)
+    ing.set_defaults(func=cmd_ingest)
 
     pub = sub.add_parser("publish", help="загрузить аудио в KV и отправить манифест в Worker")
     pub.add_argument("--skip-upload", action="store_true", help="не загружать аудио в KV (только для отладки)")

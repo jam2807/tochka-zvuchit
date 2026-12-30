@@ -26,6 +26,13 @@ PRIMARY_VOICE = "dmitri"
 FALLBACK_VOICE = "denis"
 VALID_VOICES = ("dmitri", "denis")
 
+# Silero TTS v5_ru (CC BY-NC 4.0) — основной движок; Piper остаётся техническим fallback.
+SILERO_SPEAKERS = ("aidar", "baya", "kseniya", "xenia", "eugene")
+SILERO_DEFAULT_VOICE = "baya"
+SILERO_DIALOGUE_VOICES = {"A": "aidar", "B": "baya"}
+PIPER_DIALOGUE_VOICES = {"A": "dmitri", "B": "denis"}
+_SILERO_MODEL_CACHE: dict[str, Any] = {}
+
 PIPER_RELEASE = "2023.11.14-2"
 PIPER_LINUX_URL = (
     f"https://github.com/rhasspy/piper/releases/download/{PIPER_RELEASE}/piper_linux_x86_64.tar.gz"
@@ -341,6 +348,104 @@ def _concat_wavs(parts: list[Path], out_path: Path, *, gap_sec: float = 0.16, le
     return duration
 
 
+# ---------------------------------------------------------------------------
+# Silero TTS v5_ru (основной движок)
+# ---------------------------------------------------------------------------
+
+
+def default_engine() -> str:
+    return (config.env("TZ_TTS_ENGINE", "auto") or "auto").strip().lower()
+
+
+def _resolve_silero_voice(voice: str | None = None, *, role: str | None = None) -> str:
+    if role and role.upper() in ("A", "B"):
+        env_key = "TZ_SILERO_VOICE_A" if role.upper() == "A" else "TZ_SILERO_VOICE_B"
+        candidate = config.env(env_key) or SILERO_DIALOGUE_VOICES[role.upper()]
+    elif voice and voice in SILERO_SPEAKERS:
+        candidate = voice
+    else:
+        candidate = config.env("TZ_SILERO_VOICE") or SILERO_DEFAULT_VOICE
+    return candidate if candidate in SILERO_SPEAKERS else SILERO_DEFAULT_VOICE
+
+
+def _load_silero_model():
+    """Лениво загружает Silero v5_ru. При отсутствии torch/silero — SpeechError."""
+    if "model" in _SILERO_MODEL_CACHE:
+        return _SILERO_MODEL_CACHE["model"]
+    try:
+        import torch  # type: ignore
+        from silero import silero_tts  # type: ignore
+    except Exception as exc:  # noqa: BLE001
+        raise SpeechError(f"Silero недоступен: {type(exc).__name__}: {str(exc)[:160]}") from None
+    try:
+        try:
+            threads = max(1, min(4, os.cpu_count() or 2))
+            torch.set_num_threads(threads)
+        except Exception:
+            pass
+        model, _ = silero_tts(language="ru", speaker="v5_ru")
+        _SILERO_MODEL_CACHE["model"] = model
+        return model
+    except Exception as exc:  # noqa: BLE001
+        raise SpeechError(f"Не удалось загрузить Silero v5_ru: {type(exc).__name__}: {str(exc)[:160]}") from None
+
+
+def _write_silero_wav(audio: Any, sample_rate: int, out_wav: Path) -> None:
+    try:
+        import numpy as np  # type: ignore
+    except Exception as exc:  # noqa: BLE001
+        raise SpeechError(f"Для Silero нужен numpy: {exc}") from None
+    if hasattr(audio, "detach"):
+        audio = audio.detach().cpu().numpy()
+    arr = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if arr.size == 0:
+        raise SpeechError("Silero вернул пустое аудио")
+    arr = np.clip(arr, -1.0, 1.0)
+    pcm = (arr * 32767.0).astype("<i2")
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(out_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(int(sample_rate))
+        wf.writeframes(pcm.tobytes())
+
+
+def _synth_with_silero(
+    *,
+    speaker: str,
+    lines: list[str],
+    work_dir: Path,
+    out_path: Path,
+) -> float:
+    """Озвучивает реплики голосом Silero и склеивает WAV с паузами."""
+    model = _load_silero_model()
+    parts: list[Path] = []
+    for i, line in enumerate(lines):
+        text = (line or "").strip()
+        if not text:
+            continue
+        try:
+            audio = model.apply_tts(text=text, speaker=speaker, sample_rate=48000)
+        except TypeError:
+            # Некоторые сборки silero не принимают sample_rate/speaker в apply_tts.
+            audio = model.apply_tts(text=text, speaker=speaker)
+        except Exception as exc:  # noqa: BLE001
+            raise SpeechError(f"Silero ({speaker}) не озвучил текст: {type(exc).__name__}: {str(exc)[:160]}") from None
+        part = work_dir / f"silero_{speaker}_{i:03d}.wav"
+        _write_silero_wav(audio, 48000, part)
+        parts.append(part)
+    if not parts:
+        raise SpeechError("Silero не получил текста для озвучки")
+    try:
+        return _concat_wavs(parts, out_path, gap_sec=0.24, lead_sec=0.12, tail_sec=0.42)
+    finally:
+        for p in parts:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
 def _synth_with_voice(
     *,
     voice: str,
@@ -381,8 +486,9 @@ def _synth_with_voice(
 def synthesize(
     text: str,
     *,
-    voice: str = PRIMARY_VOICE,
-    fallback: str = FALLBACK_VOICE,
+    voice: str | None = None,
+    fallback: str | None = None,
+    engine: str | None = None,
     out_path: str | os.PathLike[str] | None = None,
     work_dir: str | os.PathLike[str] | None = None,
     voices_dir: str | os.PathLike[str] | None = None,
@@ -391,43 +497,56 @@ def synthesize(
     timeout: float = 240.0,
     normalize: bool = True,
 ) -> dict[str, Any]:
-    """Озвучивает текст. При сбое основного голоса переключается на запасной.
+    """Озвучивает текст: Silero v5_ru (основной), при сбое — Piper.
 
-    Возвращает ``{"path", "voice", "fallbackUsed", "duration", "lines", "chars"}``.
+    Возвращает ``{"path", "voice", "engine", "fallbackUsed", "duration", "lines", "chars"}``.
     """
     source = normalize_for_tts(text) if normalize else (text or "").strip()
     lines = split_tts_lines(source)
     if not lines:
         raise SpeechError("Пустой текст для озвучки")
 
-    exe, espeak_data = ensure_piper(piper_bin)
-    vdir = Path(voices_dir) if voices_dir is not None else config.voices_dir()
-
-    cleanup_work = False
+    engine_name = (engine or default_engine()).lower()
     if work_dir is not None:
         wdir = Path(work_dir)
         wdir.mkdir(parents=True, exist_ok=True)
         run_dir = Path(tempfile.mkdtemp(prefix="tts_", dir=str(wdir)))
     else:
         run_dir = Path(tempfile.mkdtemp(prefix="tztts_"))
-        cleanup_work = True
-
     if out_path is None:
         out = Path(tempfile.mkstemp(prefix="tzvoice_", suffix=".wav")[1])
     else:
         out = Path(out_path).resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
 
-    candidates = [voice]
-    if fallback and fallback != voice:
-        candidates.append(fallback)
-    elif voice != PRIMARY_VOICE and voice != FALLBACK_VOICE:
-        candidates.append(FALLBACK_VOICE)
-    # Если запрошен denis, всё равно не пробуем dmitri: пользователь явно выбрал голос.
     errors: list[str] = []
-    used_voice = ""
-    duration = 0.0
     try:
+        if engine_name in ("auto", "silero"):
+            try:
+                speaker = _resolve_silero_voice(voice)
+                duration = _synth_with_silero(speaker=speaker, lines=lines, work_dir=run_dir, out_path=out)
+                return {
+                    "path": str(out),
+                    "voice": f"silero:{speaker}",
+                    "engine": "silero",
+                    "fallbackUsed": False,
+                    "duration": round(duration, 3),
+                    "lines": len(lines),
+                    "chars": len(source),
+                }
+            except Exception as exc:  # noqa: BLE001 — Silero не должен ронять новости
+                errors.append(f"silero: {exc}")
+                _log(f"Silero недоступен ({str(exc)[:200]}), пробую Piper")
+
+        exe, espeak_data = ensure_piper(piper_bin)
+        vdir = Path(voices_dir) if voices_dir is not None else config.voices_dir()
+        piper_voice = voice if voice in VALID_VOICES else PRIMARY_VOICE
+        piper_fallback = fallback if fallback in VALID_VOICES else FALLBACK_VOICE
+        candidates = [piper_voice]
+        if piper_fallback and piper_fallback != piper_voice:
+            candidates.append(piper_fallback)
+        used_voice = ""
+        duration = 0.0
         for cand in candidates:
             try:
                 duration = _synth_with_voice(
@@ -449,17 +568,125 @@ def synthesize(
                     _log(f"Голос {cand} недоступен ({str(exc)[:180]}), пробую {candidates[-1]}")
         if not used_voice:
             raise SpeechError("Не удалось озвучить текст: " + "; ".join(errors))
+        return {
+            "path": str(out),
+            "voice": used_voice,
+            "engine": "piper",
+            "fallbackUsed": bool(errors) or used_voice != piper_voice,
+            "duration": round(duration, 3),
+            "lines": len(lines),
+            "chars": len(source),
+        }
     finally:
-        if cleanup_work:
-            shutil.rmtree(run_dir, ignore_errors=True)
-        else:
-            shutil.rmtree(run_dir, ignore_errors=True)
+        shutil.rmtree(run_dir, ignore_errors=True)
 
-    return {
-        "path": str(out),
-        "voice": used_voice,
-        "fallbackUsed": used_voice != voice,
-        "duration": round(duration, 3),
-        "lines": len(lines),
-        "chars": len(source),
-    }
+
+def synthesize_dialogue(
+    turns: list[dict[str, Any]],
+    *,
+    voices: dict[str, str] | None = None,
+    engine: str | None = None,
+    out_path: str | os.PathLike[str] | None = None,
+    work_dir: str | os.PathLike[str] | None = None,
+    voices_dir: str | os.PathLike[str] | None = None,
+    piper_bin: str | None = None,
+    length_scale: float = 0.95,
+    timeout: float = 240.0,
+    normalize: bool = True,
+) -> dict[str, Any]:
+    """Озвучивает диалог двух ведущих (A/B) или монолог; склеивает реплики с паузами."""
+    clean: list[tuple[str, str]] = []
+    for turn in turns or []:
+        if not isinstance(turn, dict):
+            continue
+        role = str(turn.get("speaker") or turn.get("role") or "A").strip().upper()[:1]
+        if role not in ("A", "B"):
+            role = "A"
+        raw = str(turn.get("text") or "")
+        text = normalize_for_tts(raw) if normalize else raw.strip()
+        if text:
+            clean.append((role, text))
+    if not clean:
+        raise SpeechError("Пустой диалог для озвучки")
+
+    engine_name = (engine or default_engine()).lower()
+    if work_dir is not None:
+        wdir = Path(work_dir)
+        wdir.mkdir(parents=True, exist_ok=True)
+        run_dir = Path(tempfile.mkdtemp(prefix="ttsd_", dir=str(wdir)))
+    else:
+        run_dir = Path(tempfile.mkdtemp(prefix="tzttsd_"))
+    if out_path is None:
+        out = Path(tempfile.mkstemp(prefix="tzdialog_", suffix=".wav")[1])
+    else:
+        out = Path(out_path).resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+
+    total_chars = sum(len(t) for _, t in clean)
+    roles = sorted({r for r, _ in clean})
+    errors: list[str] = []
+    try:
+        if engine_name in ("auto", "silero"):
+            try:
+                speaker_map = {role: _resolve_silero_voice((voices or {}).get(role), role=role) for role in roles}
+                parts: list[Path] = []
+                for i, (role, text) in enumerate(clean):
+                    part = run_dir / f"turn_{i:03d}.wav"
+                    _synth_with_silero(
+                        speaker=speaker_map[role],
+                        lines=[text],
+                        work_dir=run_dir,
+                        out_path=part,
+                    )
+                    parts.append(part)
+                duration = _concat_wavs(parts, out, gap_sec=0.30, lead_sec=0.14, tail_sec=0.45)
+                used = "+".join(f"silero:{speaker_map[r]}" for r in roles)
+                return {
+                    "path": str(out),
+                    "voice": used[:40],
+                    "engine": "silero",
+                    "fallbackUsed": False,
+                    "duration": round(duration, 3),
+                    "lines": len(clean),
+                    "turns": len(clean),
+                    "chars": total_chars,
+                }
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"silero: {exc}")
+                _log(f"Silero (диалог) недоступен ({str(exc)[:200]}), пробую Piper")
+
+        exe, espeak_data = ensure_piper(piper_bin)
+        vdir = Path(voices_dir) if voices_dir is not None else config.voices_dir()
+        piper_map = {
+            "A": ((voices or {}).get("A") if (voices or {}).get("A") in VALID_VOICES else PIPER_DIALOGUE_VOICES["A"]),
+            "B": ((voices or {}).get("B") if (voices or {}).get("B") in VALID_VOICES else PIPER_DIALOGUE_VOICES["B"]),
+        }
+        parts = []
+        for i, (role, text) in enumerate(clean):
+            part = run_dir / f"turn_piper_{i:03d}.wav"
+            _synth_with_voice(
+                voice=piper_map[role],
+                lines=split_tts_lines(text),
+                exe=exe,
+                espeak_data=espeak_data,
+                voices_dir=vdir,
+                work_dir=run_dir,
+                out_path=part,
+                length_scale=length_scale,
+                timeout=timeout,
+            )
+            parts.append(part)
+        duration = _concat_wavs(parts, out, gap_sec=0.30, lead_sec=0.14, tail_sec=0.45)
+        used = "+".join(piper_map[r] for r in roles)
+        return {
+            "path": str(out),
+            "voice": used[:40],
+            "engine": "piper",
+            "fallbackUsed": bool(errors),
+            "duration": round(duration, 3),
+            "lines": len(clean),
+            "turns": len(clean),
+            "chars": total_chars,
+        }
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)

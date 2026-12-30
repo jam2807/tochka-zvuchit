@@ -15,6 +15,7 @@ import {
   buildMusicGap,
   buildMusicOnlyPayload,
   buildRegularSegmentPayload,
+  extractMusic,
   parsePayload,
   planSchedule,
   seededShuffle,
@@ -69,10 +70,18 @@ test('Minsk wall-clock grid and dayparts', () => {
   assert.equal(daypartFor(MINSK_0700 - 1), 'night'); // 06:59:59
 });
 
-test('slot grid: :00/:30 digest, :10/:40 main, :20/:50 music', () => {
+test('slot grid: news every 10 minutes; :40 analysis by default', () => {
   const kinds = [];
   for (let i = 0; i < 6; i++) kinds.push(slotKindFor(MINSK_0700 + i * 600));
-  assert.deepEqual(kinds, ['digest', 'main', null, 'digest', 'main', null]);
+  assert.deepEqual(kinds, ['digest', 'main', 'main', 'digest', 'analysis', 'main']);
+  // Без слота разбора все отрезки всё равно начинаются с новостей.
+  const noAnalysis = [];
+  for (let i = 0; i < 6; i++) noAnalysis.push(slotKindFor(MINSK_0700 + i * 600, []));
+  assert.deepEqual(noAnalysis, ['digest', 'main', 'main', 'digest', 'main', 'main']);
+  // Два раза в час: :20 и :50.
+  const twice = [];
+  for (let i = 0; i < 6; i++) twice.push(slotKindFor(MINSK_0700 + i * 600, [20, 50]));
+  assert.deepEqual(twice, ['digest', 'main', 'analysis', 'digest', 'main', 'analysis']);
   assert.equal(segmentStartSec(MINSK_0700 + 599), MINSK_0700);
   assert.equal(segmentStartSec(MINSK_0700 + 600), MINSK_0700 + 600);
 });
@@ -90,6 +99,29 @@ test('normalizeManifest drops unsafe files and invalid durations', () => {
   assert.equal(m.tracks.length, 2);
   assert.equal(m.tracks[0].daypart, 'morning');
   assert.equal(m.tracks[1].daypart, 'day');
+
+  const licensed = normalizeManifest({
+    tracks: [
+      {
+        id: 'jm_1',
+        title: 'Ocean',
+        artist: 'Jane Doe',
+        file: 'jm_1.m4a',
+        duration: 210,
+        daypart: 'night',
+        license: 'CC BY 4.0',
+        licenseUrl: 'https://creativecommons.org/licenses/by/4.0/',
+        source: 'Jamendo',
+        sourceUrl: 'https://www.jamendo.com/track/1',
+        artist2: 'x',
+      },
+    ],
+  }).tracks[0];
+  assert.equal(licensed.artist, 'Jane Doe');
+  assert.equal(licensed.license, 'CC BY 4.0');
+  assert.equal(licensed.licenseUrl, 'https://creativecommons.org/licenses/by/4.0/');
+  assert.equal(licensed.sourceUrl, 'https://www.jamendo.com/track/1');
+  assert.equal(licensed.source, 'Jamendo');
 });
 
 test('buildMusicGap covers a gap without holes and clips the tail', () => {
@@ -169,28 +201,55 @@ test('regular segment without speech slot ignores capsule and is music only', ()
   assert.equal(payload.items[0].startSec, 0);
 });
 
-test('assignCapsules prioritizes newest, avoids immediate repeats, respects recent usage', () => {
+test('assignCapsules: news in every slot, analysis fallback to main, LRU rotation', () => {
   const capsules = makeCapsules();
   const starts = [];
   for (let i = 0; i < 6; i++) starts.push(MINSK_0700 + i * 600);
   const assigned = assignCapsules(starts, capsules, []);
-  // First digest slot gets newest digest, first main slot gets newest main
+  // :00 digest -> newest digest; :10 / :20 main -> newest then next; :30 digest -> dig-2;
+  // :40 analysis slot has no analysis capsule yet -> falls back to main; :50 main -> main-2.
   assert.equal(assigned.get(starts[0]).id, 'dig-1');
   assert.equal(assigned.get(starts[1]).id, 'main-1');
+  assert.equal(assigned.get(starts[2]).id, 'main-2');
   assert.equal(assigned.get(starts[3]).id, 'dig-2');
-  assert.equal(assigned.get(starts[4]).id, 'main-2');
-  assert.equal(assigned.get(starts[2]), undefined);
-  assert.equal(assigned.get(starts[5]), undefined);
+  assert.equal(assigned.get(starts[4]).id, 'main-1');
+  assert.equal(assigned.get(starts[5]).id, 'main-2');
+  // Every ten-minute boundary got a capsule.
+  for (const start of starts) assert.ok(assigned.get(start));
 
-  // If dig-1 is currently airing, next digest slot must not repeat it right away
+  // If dig-1 is currently airing, next digest slot must not repeat it right away.
   const recent = [{ starts_at: MINSK_0700, ends_at: MINSK_0700 + 600, kind: 'regular', payload: { items: [{ kind: 'speech', capsuleId: 'dig-1', capsuleKind: 'digest' }] } }];
   const starts2 = [MINSK_0700 + 600, MINSK_0700 + 1200, MINSK_0700 + 1800, MINSK_0700 + 2400];
   const assigned2 = assignCapsules(starts2, capsules, recent);
   assert.equal(assigned2.get(starts2[0]).id, 'main-1');
-  assert.equal(assigned2.get(starts2[1]), undefined);
+  assert.equal(assigned2.get(starts2[1]).id, 'main-2');
   assert.notEqual(assigned2.get(starts2[2]).id, 'dig-1');
-  assert.equal(assigned2.get(starts2[2]).id, 'dig-2'); // dig-1 count=1, dig-2 count=0 newest among unused
-  assert.equal(assigned2.get(starts2[3]).id, 'main-2');
+  assert.equal(assigned2.get(starts2[2]).id, 'dig-2');
+  assert.equal(assigned2.get(starts2[3]).id, 'main-1');
+});
+
+test('assignCapsules puts analysis capsules into analysis slots and reuses them by LRU', () => {
+  const capsules = [
+    ...makeCapsules(),
+    { id: 'an-1', kind: 'analysis', title: 'Разбор 1', duration: 70, created_at: 1798599600 + 500, active: 1 },
+    { id: 'an-2', kind: 'analysis', title: 'Разбор 2', duration: 75, created_at: 1798599600 + 100, active: 1 },
+  ];
+  // 07:00 (digest), 07:40 and 08:40 (analysis slots of the next two hours).
+  const starts = [MINSK_0700, MINSK_0700 + 2400, MINSK_0700 + 6000];
+  const assigned = assignCapsules(starts, capsules, [], { settings: { analysis_frequency: 'hourly' } });
+  assert.equal(assigned.get(starts[0]).id, 'dig-1');
+  assert.equal(assigned.get(starts[1]).id, 'an-1');
+  assert.equal(assigned.get(starts[1]).kind, 'analysis');
+  assert.equal(assigned.get(starts[2]).id, 'an-2');
+  // Twice an hour uses :20 and :50 and falls back to main when analysis is exhausted; never adjacent repeat.
+  const twiceStarts = [];
+  for (let i = 0; i < 6; i++) twiceStarts.push(MINSK_0700 + i * 600);
+  const twice = assignCapsules(twiceStarts, capsules, [], { settings: { analysis_frequency: 'twice' } });
+  assert.equal(twice.get(twiceStarts[2]).kind, 'analysis');
+  assert.equal(twice.get(twiceStarts[5]).kind, 'analysis');
+  assert.notEqual(twice.get(twiceStarts[2]).id, twice.get(twiceStarts[5]).id);
+  const off = assignCapsules(twiceStarts, capsules, [], { settings: { analysis_frequency: 'off' } });
+  assert.ok([...off.values()].every((c) => c.kind !== 'analysis'));
 });
 
 test('launch segment: jingle then loop, exact total duration', () => {
@@ -268,6 +327,70 @@ test('planSchedule builds the current segment when it is missing (fresh start)',
   assert.equal(plan.keptCurrent, false);
   assert.equal(plan.rows[0].startsAt, MINSK_0700);
   assert.equal(plan.rows.length, 3); // current + 2 future within 20 minutes
+});
+
+test('music rotation: no track repeats across the horizon until the library is exhausted', () => {
+  const manifest = normalizeManifest(makeManifest(90, 140));
+  const plan = planSchedule({
+    now: MINSK_0700,
+    horizonSec: 3600,
+    recentRows: [],
+    currentExists: false,
+    capsules: makeCapsules(),
+    manifest,
+    assetsBase: ASSETS,
+  });
+  const ids = [];
+  for (const row of plan.rows) {
+    for (const it of row.payload.items) {
+      if (it.kind === 'music' && !it.loop) {
+        assert.ok(it.trackId, 'music item must carry trackId');
+        assert.equal(it.subtitle.includes('AI'), false, 'no AI labels in music subtitles');
+        ids.push(it.trackId);
+      }
+    }
+  }
+  assert.ok(ids.length > 12, `expected many music picks, got ${ids.length}`);
+  assert.equal(new Set(ids).size, ids.length, 'no track may repeat in the same round');
+
+  // Rebuild after three aired segments: history must prevent repeating them.
+  const playedRows = plan.rows.slice(0, 3).map((r) => ({
+    starts_at: r.startsAt,
+    ends_at: r.endsAt,
+    kind: 'regular',
+    payload: JSON.stringify(r.payload),
+  }));
+  const playedIds = new Set(ids.slice(0, playedRows.reduce((n, r) => n + extractMusic(r.payload).length, 0)));
+  const now2 = plan.rows[3].startsAt + 30;
+  const plan2 = planSchedule({
+    now: now2,
+    horizonSec: 1200,
+    recentRows: playedRows,
+    currentExists: false,
+    capsules: makeCapsules(),
+    manifest,
+    assetsBase: ASSETS,
+  });
+  const newIds = plan2.rows.flatMap((r) => r.payload.items.filter((i) => i.kind === 'music' && !i.loop).map((i) => i.trackId));
+  assert.ok(newIds.length > 0);
+  assert.ok(newIds.every((id) => !playedIds.has(id)), 'aired tracks must not repeat after rebuild');
+});
+
+test('music rotation uses soft daypart preference with a shared deck', () => {
+  const manifest = normalizeManifest(makeManifest(20, 150));
+  const plan = planSchedule({
+    now: MINSK_0700,
+    horizonSec: 1800,
+    recentRows: [],
+    currentExists: false,
+    capsules: makeCapsules(),
+    manifest,
+    assetsBase: ASSETS,
+  });
+  const morning = plan.rows.filter((r) => r.payload.daypart === 'morning');
+  const musicTracks = morning.flatMap((r) => r.payload.items.filter((i) => i.kind === 'music' && !i.loop));
+  assert.ok(musicTracks.length >= 6);
+  assert.ok(musicTracks.some((i) => i.daypart === 'morning'), 'some morning-tagged tracks should play in the morning');
 });
 
 test('seededShuffle is deterministic and keeps all entries', () => {

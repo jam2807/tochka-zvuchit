@@ -78,23 +78,46 @@ export function segmentStartSec(epochSec) {
   return Math.floor(epochSec / SEGMENT_SEC) * SEGMENT_SEC;
 }
 
+export const ANALYSIS_FREQUENCIES = ['hourly', 'twice', 'off'];
+export const ANALYSIS_FORMATS = ['dialogue', 'monologue'];
+
 /**
- * Which speech slot opens a segment that starts at segmentStart (aligned to 10 min):
- *   :00 / :30 -> "digest"
- *   :10 / :40 -> "main"
- *   :20 / :50 -> null (music only)
+ * Minutes (Minsk wall clock within an hour) reserved for the "Разбор" slot.
+ *   hourly (default): :40
+ *   twice:            :20 and :50
+ *   off:              none
  */
-export function slotKindFor(segmentStart) {
+export function analysisSlotsFor(settings = {}) {
+  const frequency = settings?.analysis_frequency || settings?.frequency || 'hourly';
+  if (frequency === 'off') return [];
+  if (frequency === 'twice') return [20, 50];
+  return [40];
+}
+
+export function analysisFormatFor(settings = {}) {
+  const format = settings?.analysis_format || settings?.format || 'dialogue';
+  return format === 'monologue' ? 'monologue' : 'dialogue';
+}
+
+/**
+ * Which speech slot opens a segment that starts at segmentStart (aligned to 10 min).
+ * Every ten-minute block opens with speech:
+ *   :00 / :30 -> "digest"
+ *   analysis minutes (default :40) -> "analysis"
+ *   all other minutes (:10/:20/:30/:40/:50) -> "main"
+ */
+export function slotKindFor(segmentStart, analysisSlots = [40]) {
   const minute = minskMinute(segmentStart);
+  if (Array.isArray(analysisSlots) && analysisSlots.includes(minute)) return 'analysis';
   const inCycle = minute % 30;
   if (inCycle === 0) return 'digest';
-  if (inCycle === 10) return 'main';
-  return null;
+  return 'main';
 }
 
 export function slotLabel(slot) {
   if (slot === 'digest') return 'Дайджест';
   if (slot === 'main') return 'Главная тема';
+  if (slot === 'analysis') return 'Разбор';
   return 'Музыка';
 }
 

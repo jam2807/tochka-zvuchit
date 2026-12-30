@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Проверяет статические аудио-ассеты, манифест и контракт длительностей с Worker.
-import { existsSync, readFileSync, statSync } from 'node:fs';
+// Проверяет статические fallback-аудио и контракт музыкального манифеста.
+// Аудио лицензионных треков живёт в KV Worker и в Git не коммитится.
+import { existsSync, readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -61,6 +62,14 @@ for (const [rel, expected] of Object.entries(EXPECTED)) {
   }
 }
 
+const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/;
+const SAFE_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.m4a$/i;
+const CC_LICENSE_RE = /creativecommons\.org\/(licenses\/by\/\d\.\d|publicdomain\/zero\/1\.0)\/?$/;
+
+function isAllowedLicenseUrl(url) {
+  return typeof url === 'string' && CC_LICENSE_RE.test(url.trim());
+}
+
 console.log('Проверка музыкального манифеста:');
 const manifestPath = resolve(PUBLIC, 'music/manifest.json');
 let manifest = null;
@@ -80,48 +89,55 @@ if (!existsSync(manifestPath)) {
 if (manifest) {
   const ids = new Set();
   const files = new Set();
+  const artists = new Map();
   let totalSec = 0;
+  let ccBy = 0;
+  let cc0 = 0;
   for (const t of manifest.tracks) {
     if (!t || !t.id || !t.file) {
       fail('трек без id/file');
       continue;
     }
+    if (!SAFE_ID_RE.test(String(t.id))) fail(`${t.id}: недопустимый id`);
     if (ids.has(t.id)) fail(`дублирующийся id трека: ${t.id}`);
     ids.add(t.id);
     if (files.has(t.file)) fail(`дублирующийся файл трека: ${t.file}`);
     files.add(t.file);
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.m4a$/i.test(t.file)) {
+    if (!SAFE_FILE_RE.test(String(t.file))) {
       fail(`${t.id}: недопустимое имя файла ${t.file}`);
       continue;
     }
     if (!Number.isFinite(Number(t.duration)) || Number(t.duration) < 8 || Number(t.duration) > 600) {
       fail(`${t.id}: длительность в манифесте вне 8..600`);
     }
+    if (t.source !== 'Jamendo') fail(`${t.id}: источник должен быть Jamendo, а не «${t.source}»`);
+    if (String(t.license || '').startsWith('AI-generated') || String(t.subtitle || '').includes('AI-')) {
+      fail(`${t.id}: остались следы AI-музыки`);
+    }
+    if (!t.artist) fail(`${t.id}: не указан исполнитель`);
+    if (!isAllowedLicenseUrl(t.licenseUrl)) {
+      fail(`${t.id}: лицензия должна быть CC0 или CC BY (${t.licenseUrl || 'нет URL'})`);
+    } else if (/publicdomain\/zero/.test(t.licenseUrl)) {
+      cc0++;
+    } else {
+      ccBy++;
+    }
+    if (!/^https:\/\/(www\.)?jamendo\.com\//.test(String(t.sourceUrl || ''))) {
+      fail(`${t.id}: нет ссылки на источник Jamendo`);
+    }
+    const artist = String(t.artist || '').trim().toLowerCase();
+    if (artist) artists.set(artist, (artists.get(artist) || 0) + 1);
     totalSec += Number(t.duration) || 0;
-    const file = resolve(PUBLIC, 'media/music', t.file);
-    if (!existsSync(file)) {
-      fail(`${t.id}: файл media/music/${t.file} отсутствует`);
-      continue;
-    }
-    const size = statSync(file).size;
-    if (size < 12000) {
-      fail(`${t.id}: подозрительно маленький файл (${size} байт)`);
-      continue;
-    }
-    if (!isM4a(file)) {
-      fail(`${t.id}: нет ftyp-заголовка M4A`);
-      continue;
-    }
-    try {
-      const dur = probeDuration(file);
-      if (Math.abs(dur - Number(t.duration)) > 0.35) {
-        fail(`${t.id}: длительность файла ${dur.toFixed(2)} с != манифест ${t.duration}`);
-      }
-    } catch (e) {
-      fail(`${t.id}: ffprobe не смог прочитать файл`);
-    }
   }
-  if (!failed) ok(`все файлы на месте; суммарно ${(totalSec / 60).toFixed(1)} мин музыки`);
+  for (const [artist, count] of artists) {
+    if (count > 4) fail(`слишком много треков одного исполнителя «${artist}»: ${count}`);
+  }
+  if (!failed) {
+    ok(
+      `треков ${manifest.tracks.length}, исполнителей ${artists.size}, CC BY ${ccBy}, CC0 ${cc0}, ` +
+        `суммарно ${(totalSec / 60).toFixed(1)} мин; аудио хранится в KV Worker`,
+    );
+  }
 }
 
 if (failed) {

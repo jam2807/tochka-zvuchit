@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import io
 import json
+import os
 import sys
 import tarfile
 import tempfile
@@ -179,6 +180,7 @@ class VoiceConfigTests(unittest.TestCase):
                     "Первое предложение. Второе предложение.",
                     voice="dmitri",
                     fallback="denis",
+                    engine="piper",
                     out_path=td / "out.wav",
                     work_dir=td / "work",
                     piper_bin=str(exe),
@@ -210,6 +212,7 @@ class VoiceConfigTests(unittest.TestCase):
                     "Одно предложение.",
                     voice="dmitri",
                     fallback="denis",
+                    engine="piper",
                     out_path=td / "out.wav",
                     work_dir=td / "work",
                     piper_bin=str(exe),
@@ -217,6 +220,122 @@ class VoiceConfigTests(unittest.TestCase):
             self.assertEqual(calls, ["dmitri"])
             self.assertEqual(result["voice"], "dmitri")
             self.assertFalse(result["fallbackUsed"])
+
+
+def _write_tone(path: Path, frames: int = 1600) -> None:
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(b"\x00\x00" * frames)
+
+
+class SileroEngineTests(unittest.TestCase):
+    def test_silero_default_voice_and_no_piper_needed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+
+            def fake_silero(*, speaker, lines, work_dir, out_path):
+                self.assertEqual(speaker, "baya")
+                self.assertTrue(lines)
+                _write_tone(out_path)
+                return 0.4
+
+            with mock.patch.object(speech, "_synth_with_silero", side_effect=fake_silero), \
+                 mock.patch.object(speech, "ensure_piper", side_effect=AssertionError("Piper must not be called")):
+                res = speech.synthesize("Одно предложение.", engine="silero", out_path=td / "out.wav", work_dir=td / "work")
+            self.assertEqual(res["voice"], "silero:baya")
+            self.assertEqual(res["engine"], "silero")
+            self.assertFalse(res["fallbackUsed"])
+            self.assertTrue((td / "out.wav").is_file())
+
+    def test_auto_falls_back_to_piper_when_silero_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            exe = td / "piper.exe"
+            exe.write_bytes(b"fake")
+            calls = []
+
+            def fake_piper(**kwargs):
+                calls.append(kwargs["voice"])
+                _write_tone(kwargs["out_path"])
+                return 0.2
+
+            with mock.patch.object(speech, "_synth_with_silero", side_effect=speech.SpeechError("silero сломан")), \
+                 mock.patch.object(speech, "_synth_with_voice", side_effect=fake_piper):
+                res = speech.synthesize("Одно предложение.", engine="auto", out_path=td / "out.wav", work_dir=td / "work", piper_bin=str(exe))
+            self.assertEqual(calls, ["dmitri"])
+            self.assertEqual(res["voice"], "dmitri")
+            self.assertEqual(res["engine"], "piper")
+            self.assertTrue(res["fallbackUsed"])
+
+    def test_dialogue_uses_two_silero_voices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            spoken = []
+
+            def fake_silero(*, speaker, lines, work_dir, out_path):
+                spoken.append((speaker, lines[0]))
+                _write_tone(out_path)
+                return 0.3
+
+            turns = [
+                {"speaker": "A", "text": "Что это значит?"},
+                {"speaker": "B", "text": "Это значит, что изменения вступят в силу."},
+                {"speaker": "A", "text": "А когда?"},
+            ]
+            with mock.patch.object(speech, "_synth_with_silero", side_effect=fake_silero):
+                res = speech.synthesize_dialogue(turns, engine="silero", out_path=td / "dialog.wav", work_dir=td / "work")
+            self.assertEqual([s for s, _ in spoken], ["aidar", "baya", "aidar"])
+            self.assertIn("silero:aidar", res["voice"])
+            self.assertIn("silero:baya", res["voice"])
+            self.assertEqual(res["engine"], "silero")
+            self.assertEqual(res["turns"], 3)
+            self.assertTrue((td / "dialog.wav").is_file())
+
+    def test_dialogue_falls_back_to_piper_voices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            exe = td / "piper.exe"
+            exe.write_bytes(b"fake")
+            voices = []
+
+            def fake_piper(**kwargs):
+                voices.append(kwargs["voice"])
+                _write_tone(kwargs["out_path"])
+                return 0.2
+
+            turns = [
+                {"speaker": "A", "text": "Первая реплика."},
+                {"speaker": "B", "text": "Вторая реплика."},
+            ]
+            with mock.patch.object(speech, "_synth_with_silero", side_effect=speech.SpeechError("нет Silero")), \
+                 mock.patch.object(speech, "_synth_with_voice", side_effect=fake_piper):
+                res = speech.synthesize_dialogue(turns, engine="auto", out_path=td / "dialog.wav", work_dir=td / "work", piper_bin=str(exe))
+            self.assertEqual(voices, ["dmitri", "denis"])
+            self.assertEqual(res["voice"], "dmitri+denis")
+            self.assertEqual(res["engine"], "piper")
+            self.assertTrue(res["fallbackUsed"])
+
+    def test_dialogue_voice_env_override(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            seen = []
+
+            def fake_silero(*, speaker, lines, work_dir, out_path):
+                seen.append(speaker)
+                _write_tone(out_path)
+                return 0.2
+
+            turns = [{"speaker": "A", "text": "Первая реплика."}, {"speaker": "B", "text": "Вторая реплика."}]
+            with mock.patch.dict(os.environ, {"TZ_SILERO_VOICE_A": "eugene", "TZ_SILERO_VOICE_B": "kseniya"}, clear=False), \
+                 mock.patch.object(speech, "_synth_with_silero", side_effect=fake_silero):
+                speech.synthesize_dialogue(turns, engine="silero", out_path=td / "d.wav", work_dir=td / "w")
+            self.assertEqual(seen, ["eugene", "kseniya"])
+
+    def test_dialogue_empty_rejected(self):
+        with self.assertRaises(speech.SpeechError):
+            speech.synthesize_dialogue([{"speaker": "A", "text": "   "}], engine="silero")
 
 
 if __name__ == "__main__":

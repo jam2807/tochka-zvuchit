@@ -1,11 +1,11 @@
 """Конвейер новостей «Точка Звучит».
 
-Запуск: python -m pipeline.news [--dry-run] [--force] [--cap 1|2]
+Запуск: python -m pipeline.news [--dry-run] [--force] [--cap 6]
 
-Один запуск с хотя бы одним новым подходящим материалом:
+Один запуск с новыми подходящими материалами:
 RSS -> белый список рубрик -> стоп-слова -> /api/pipeline/check ->
-главная тема + скользящий дайджест -> Piper TTS -> ffmpeg -> /api/pipeline/ingest ->
-/api/pipeline/rebuild -> отчёт в журнал Worker.
+полные лиды со страниц статей -> короткие и расширенные главные темы + дайджесты ->
+Silero TTS (Piper fallback) -> ffmpeg -> /api/pipeline/ingest -> /api/pipeline/rebuild.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import traceback
 from collections import Counter
 from pathlib import Path
@@ -201,7 +202,7 @@ def run(args: argparse.Namespace) -> int:
 
     force = bool(args.force)
     if force:
-        _log("Режим --force: собираю капсулы даже без новых материалов и без проверки повтора дайджеста.")
+        _log("Режим --force: собираю капсулы из свежих материалов без проверки новых guid.")
         plan_guids = set(eligible_guids)
         plan_recent = None
     else:
@@ -209,32 +210,75 @@ def run(args: argparse.Namespace) -> int:
         plan_recent = recent
 
     if not plan_guids:
-        _log("Новых подходящих материалов нет — капсулы не собираем.")
+        _log("Новых подходящих материалов нет — капсулы не собираем (старые продолжает крутить эфир).")
         return 0
 
-    plan = editorial.choose_capsule_plan(eligible, plan_guids, plan_recent)
-    _print_results(eligible, rejected, plan)
+    # 1. Отбираем темы до похода на сайт: короткие/расширенные главные и варианты дайджеста.
+    new_articles = sorted(
+        (a for a in eligible if a.guid in plan_guids),
+        key=lambda a: (a.published_at,),
+        reverse=True,
+    )
+    digest_variants = editorial.select_digest_variants(
+        eligible,
+        plan_recent,
+        size=3,
+        max_variants=max(0, int(args.digests)),
+    )
+    _log(
+        f"Новых материалов: {len(new_articles)}; план: коротких тем до {args.mains}, "
+        f"расширенных до {args.extended}, дайджестов {len(digest_variants)}"
+    )
+
+    # 2. Полный лид со страницы статьи: первое предложение для короткой темы/дайджеста,
+    #    2–3 предложения для расширенной темы. При ошибке — откат на RSS-анонс.
+    site_cache: dict[str, str] = {}
+    enriched: dict[str, editorial.Article] = {}
+
+    def prepare(art: editorial.Article) -> editorial.Article:
+        if art.guid in enriched:
+            return enriched[art.guid]
+        had_site = art.guid not in site_cache
+        updated = editorial.enrich_article_with_site(art, cache=site_cache)
+        if had_site and not site_cache.get(art.guid):
+            _log(f"  страница недоступна, беру RSS-анонс: {art.title[:70]}")
+        elif updated.source.endswith("+site"):
+            _log(f"  полный лид со страницы: {art.title[:70]} ({len(updated.lead)} знаков)")
+        enriched[art.guid] = updated
+        time.sleep(0.15)
+        return updated
 
     jobs: list[dict] = []
-    main = plan.get("main")
-    digest = plan.get("digest") or []
-
-    if main is not None:
+    for art in new_articles[: max(0, int(args.mains))]:
+        full = prepare(art)
         jobs.append(
             {
                 "kind": "main",
-                "key": main.guid,
-                "meta": capsules.main_capsule_meta(main),
-                "text": capsules.build_main_text(main),
+                "key": full.guid,
+                "meta": capsules.main_capsule_meta(full),
+                "text": capsules.build_main_text(full, extended=False),
             }
         )
-    if digest:
+    for art in new_articles[: max(0, int(args.extended))]:
+        full = prepare(art)
+        ext_text = capsules.build_extended_text(full)
+        if ext_text:
+            jobs.append(
+                {
+                    "kind": "main",
+                    "key": full.guid + "|extended",
+                    "meta": capsules.main_capsule_meta(full),
+                    "text": ext_text,
+                }
+            )
+    for items in digest_variants:
+        full_items = [prepare(a) for a in items]
         jobs.append(
             {
                 "kind": "digest",
-                "key": "|".join(a.guid for a in digest),
-                "meta": capsules.digest_capsule_meta(digest),
-                "text": capsules.build_digest_text(digest),
+                "key": "|".join(a.guid for a in full_items),
+                "meta": capsules.digest_capsule_meta(full_items),
+                "text": capsules.build_digest_text(full_items),
             }
         )
     if args.cap and len(jobs) > int(args.cap):
@@ -242,6 +286,9 @@ def run(args: argparse.Namespace) -> int:
     if not jobs:
         _log("Нет капсул для сборки в этом запуске.")
         return 0
+    plan = {"digest_skip_reason": None if digest_variants else "no_new_digest_sets"}
+    for j in jobs:
+        _log(f"  капсула {j['kind']}: {j['meta']['title'][:90]} ({len(j['text'])} знаков)")
 
     work_root = config.cache_dir() / "work"
     work_root.mkdir(parents=True, exist_ok=True)
@@ -317,8 +364,11 @@ def run(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m pipeline.news", description="Конвейер новостей «Точка Звучит»")
     p.add_argument("--dry-run", action="store_true", help="только показать редакционный отбор, без API и озвучки")
-    p.add_argument("--force", action="store_true", help="собрать капсулы даже без новых материалов и без дедупликации дайджеста")
-    p.add_argument("--cap", type=int, choices=(1, 2), default=2, help="максимум капсул за запуск (по умолчанию 2: главная + дайджест)")
+    p.add_argument("--force", action="store_true", help="собрать капсулы из свежих материалов без проверки новых guid")
+    p.add_argument("--cap", type=int, default=6, help="максимум капсул за запуск (по умолчанию 6)")
+    p.add_argument("--mains", type=int, default=2, help="сколько коротких главных тем собрать (по умолчанию 2)")
+    p.add_argument("--extended", type=int, default=1, help="сколько расширенных главных тем собрать (по умолчанию 1)")
+    p.add_argument("--digests", type=int, default=2, help="сколько вариантов дайджеста собрать (по умолчанию 2)")
     p.add_argument("--hours", type=float, default=36.0, help="максимальный возраст материала в часах (по умолчанию 36)")
     p.add_argument("--rss-url", default=None, help="переопределить URL RSS (для отладки)")
     return p

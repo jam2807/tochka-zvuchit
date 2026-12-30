@@ -2,35 +2,20 @@ name: Music pipeline
 
 on:
   schedule:
-    # Раз в сутки в 01:15 UTC (04:15 по Минску): один новый трек, ротация частей суток.
+    # Раз в сутки в 01:15 UTC (04:15 по Минску): добираем лицензионные треки до цели.
     - cron: "15 1 * * *"
   workflow_dispatch:
     inputs:
-      count:
-        description: "Сколько треков (пусто = авто: 10 при старте библиотеки или 1 в день)"
+      limit:
+        description: "Сколько треков добавить за этот запуск (1..80)"
         required: false
-        default: ""
+        default: "30"
         type: string
-      dayparts:
-        description: "Части суток: all или morning,day,evening,attention,night (пусто = по плану)"
+      target:
+        description: "Целевой размер библиотеки (200..280)"
         required: false
-        default: ""
+        default: "250"
         type: string
-      duration:
-        description: "Длительность трека в секундах (30..600)"
-        required: false
-        default: "150"
-        type: string
-      salt:
-        description: "Соль для уникальности плана (необязательно)"
-        required: false
-        default: ""
-        type: string
-      auto_bootstrap:
-        description: "Автостарт библиотеки: 10 треков (по 2 на часть суток), пока настоящих треков меньше 5"
-        required: false
-        default: true
-        type: boolean
 
 permissions:
   contents: write
@@ -41,20 +26,16 @@ concurrency:
 
 jobs:
   music:
-    name: ACE-Step → ffmpeg → KV Worker → эфир
+    name: Jamendo → ffmpeg → KV Worker → эфир
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
     env:
       PYTHONIOENCODING: utf-8
       PIPELINE_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
-      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      JAMENDO_CLIENT_ID: ${{ secrets.JAMENDO_CLIENT_ID }}
       WORKER_URL: ${{ vars.WORKER_URL }}
-      TZ_ACESTEP_SPACES: ${{ vars.TZ_ACESTEP_SPACES || 'Kansasfan/Ace-Step-v1.5,Blursed/Ace-Step-v1.5' }}
-      INPUT_COUNT: ${{ inputs.count }}
-      INPUT_DAYPARTS: ${{ inputs.dayparts }}
-      INPUT_DURATION: ${{ inputs.duration || '150' }}
-      INPUT_SALT: ${{ inputs.salt }}
-      INPUT_AUTO_BOOTSTRAP: ${{ github.event_name == 'schedule' || inputs.auto_bootstrap }}
+      INPUT_LIMIT: ${{ inputs.limit || '30' }}
+      INPUT_TARGET: ${{ inputs.target || '250' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -69,9 +50,21 @@ jobs:
             echo "::error::Не задан secret PIPELINE_TOKEN (Settings → Secrets and variables → Actions)"
             missing=1
           fi
-          if [ -z "${WORKER_URL:-}" ]; then
-            echo "::error::Не задана variable WORKER_URL (Settings → Secrets and variables → Actions → Variables)"
+          if [ -z "${JAMENDO_CLIENT_ID:-}" ]; then
+            echo "::error::Не задан secret JAMENDO_CLIENT_ID"
             missing=1
+          fi
+          if [ -z "${WORKER_URL:-}" ]; then
+            echo "::error::Не задана variable WORKER_URL"
+            missing=1
+          fi
+          if ! [[ "${INPUT_LIMIT}" =~ ^[0-9]+$ ]] || [ "${INPUT_LIMIT}" -lt 1 ] || [ "${INPUT_LIMIT}" -gt 80 ]; then
+            echo "::error::limit должен быть целым числом от 1 до 80"
+            exit 1
+          fi
+          if ! [[ "${INPUT_TARGET}" =~ ^[0-9]+$ ]] || [ "${INPUT_TARGET}" -lt 1 ] || [ "${INPUT_TARGET}" -gt 280 ]; then
+            echo "::error::target должен быть целым числом от 1 до 280"
+            exit 1
           fi
           exit $missing
 
@@ -97,59 +90,25 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -r pipeline/requirements.txt
 
-      - name: Generate tracks
+      - name: Ingest licensed tracks from Jamendo
         shell: bash
         run: |
-          args=(generate)
-          if [ "${INPUT_AUTO_BOOTSTRAP:-false}" = "true" ]; then
-            args+=(--auto-bootstrap)
-          fi
-          if [ -n "${INPUT_COUNT:-}" ]; then
-            if ! [[ "$INPUT_COUNT" =~ ^[0-9]+$ ]]; then
-              echo "count должен быть целым числом" >&2
-              exit 2
-            fi
-            args+=(--count "$INPUT_COUNT")
-          fi
-          if [ -n "${INPUT_DAYPARTS:-}" ]; then
-            if ! [[ "$INPUT_DAYPARTS" =~ ^(all|morning|day|evening|attention|night)(,(morning|day|evening|attention|night))*$ ]]; then
-              echo "dayparts: ожидается all или список morning,day,evening,attention,night" >&2
-              exit 2
-            fi
-            args+=(--dayparts "$INPUT_DAYPARTS")
-          fi
-          if [ -n "${INPUT_DURATION:-}" ]; then
-            if ! [[ "$INPUT_DURATION" =~ ^[0-9]+$ ]]; then
-              echo "duration должен быть целым числом" >&2
-              exit 2
-            fi
-            args+=(--duration "$INPUT_DURATION")
-          fi
-          if [ -n "${INPUT_SALT:-}" ]; then
-            args+=(--salt "$INPUT_SALT")
-          fi
-          echo "Команда: python -m pipeline.music ${args[*]}"
-          python -X utf8 -m pipeline.music "${args[@]}"
+          python -X utf8 -m pipeline.music ingest --limit "${INPUT_LIMIT}" --target "${INPUT_TARGET}"
 
-      - name: Commit and push generated music
-        id: commit
+      - name: Upload audio to Worker KV and publish manifest
+        shell: bash
+        run: python -X utf8 -m pipeline.music publish
+
+      - name: Commit manifest (audio stays in KV, not in git)
         shell: bash
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add public/media/music public/music/manifest.json
+          git add public/music/manifest.json
           if git diff --cached --quiet; then
-            echo "Нет изменений для коммита."
-            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Манифест не изменился — коммит не нужен."
             exit 0
           fi
-          git commit -m "music: новые треки $(date -u +%Y-%m-%d)"
+          git commit -m "music: обновление библиотеки $(date -u +%Y-%m-%d)"
           git pull --rebase --autostash origin main
           git push origin HEAD:main
-          echo "changed=true" >> "$GITHUB_OUTPUT"
-
-      - name: Upload new audio to Worker KV and publish manifest
-        # Аудио хранится в KV Worker и раздаётся через /api/audio/music/:id.m4a.
-        # Отдельный деплой Cloudflare не нужен: достаточно PIPELINE_TOKEN и WORKER_URL.
-        shell: bash
-        run: python -X utf8 -m pipeline.music publish

@@ -1,3 +1,7 @@
-# Новостной конвейер (python -m pipeline.news): только лёгкие зависимости.
-# ffmpeg/ffprobe и Piper бинарник скачиваются/используются отдельно.
+# Новостной и аналитический конвейеры (python -m pipeline.news / pipeline.analysis).
+# TTS: Silero (torch CPU + silero), резервный Piper скачивается отдельно.
+# ffmpeg/ffprobe берутся из окружения runner.
 certifi>=2024.2.2
+numpy>=1.26
+omegaconf>=2.3
+silero==0.5.5

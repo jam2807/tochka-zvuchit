@@ -23,7 +23,11 @@ import {
 } from './schedule.js';
 
 export const DEFAULT_ASSETS_BASE = 'https://tochka-zvuchit.jam85.workers.dev';
-export const CAPSULE_TTL_SEC = 72 * 3600;
+export const CAPSULE_TTL_SEC = 7 * 86400;
+export const HISTORY_WINDOW_SEC = 72 * 3600;
+// Never retire the last fresh capsules of each kind: even during a quiet news day
+// every ten-minute block must be able to open with speech.
+export const MIN_ACTIVE_CAPSULES_PER_KIND = 8;
 export const STATION = {
   name: 'Точка Звучит',
   tagline: 'Портал, который звучит',
@@ -155,18 +159,47 @@ export async function listCapsulesForSchedule(db, limit = 200) {
  * Rebuild future regular segments. The already-started current segment is never
  * overwritten; if it is missing (e.g. fresh install) it is created from "now".
  */
+/**
+ * Deactivate capsules older than CAPSULE_TTL_SEC while keeping at least
+ * MIN_ACTIVE_CAPSULES_PER_KIND newest capsules of every speech kind active.
+ */
+async function pruneCapsules(db, now) {
+  const cutoff = now - CAPSULE_TTL_SEC;
+  const res = await db
+    .prepare(
+      `SELECT id, kind FROM capsules
+       WHERE active = 1 AND created_at < ?
+       ORDER BY kind ASC, created_at DESC, id DESC`,
+    )
+    .bind(cutoff)
+    .all();
+  const kept = new Map();
+  const toDisable = [];
+  for (const row of res.results || []) {
+    const kind = String(row.kind || 'main');
+    const count = kept.get(kind) || 0;
+    if (count < MIN_ACTIVE_CAPSULES_PER_KIND) {
+      kept.set(kind, count + 1);
+    } else {
+      toDisable.push(row.id);
+    }
+  }
+  for (let i = 0; i < toDisable.length; i += 50) {
+    const chunk = toDisable.slice(i, i + 50);
+    const stmts = chunk.map((id) => db.prepare('UPDATE capsules SET active = 0 WHERE id = ?').bind(id));
+    await db.batch(stmts);
+  }
+}
+
 export async function rebuildSchedule(db, env, { now, horizonSec = DEFAULT_HORIZON_SEC, source = 'admin' } = {}) {
   const t = Math.floor(now ?? Date.now() / 1000);
   const base = assetsBase(env);
   const settings = await getSettings(db);
-  // News older than 72 hours is no longer broadcast; the schedule falls back to
-  // newer capsules or to music-only segments.
-  await db
-    .prepare('UPDATE capsules SET active = 0 WHERE active = 1 AND created_at < ?')
-    .bind(t - CAPSULE_TTL_SEC)
-    .run();
+  // Capsules older than 7 days are retired, keeping a small archive per kind so
+  // the schedule never runs out of news even when the feed is quiet.
+  await pruneCapsules(db, t);
   const manifest = await getManifest(db, env, settings);
-  const capsules = await listCapsulesForSchedule(db);
+  const capsules = await listCapsulesForSchedule(db, 500);
   const curStart = segmentStartSec(t);
 
   const recentRes = await db
@@ -176,7 +209,7 @@ export async function rebuildSchedule(db, env, { now, horizonSec = DEFAULT_HORIZ
        WHERE kind = 'regular' AND starts_at >= ? AND starts_at <= ?
        ORDER BY starts_at ASC`,
     )
-    .bind(t - 7200, t)
+    .bind(t - HISTORY_WINDOW_SEC, t)
     .all();
   const recentRows = recentRes.results || [];
   const currentExists = recentRows.some((r) => Number(r.starts_at) === curStart && Number(r.ends_at) > t);
@@ -189,6 +222,7 @@ export async function rebuildSchedule(db, env, { now, horizonSec = DEFAULT_HORIZ
     capsules,
     manifest,
     assetsBase: base,
+    settings,
   });
 
   const builtAt = t;
@@ -219,8 +253,8 @@ export async function rebuildSchedule(db, env, { now, horizonSec = DEFAULT_HORIZ
         ),
     );
   }
-  // Old segments are removed, but recent two hours stay for capsule rotation accounting.
-  stmts.push(db.prepare('DELETE FROM segments WHERE ends_at < ?').bind(t - 7200));
+  // Keep 72 hours of aired segments: they drive capsule and music rotation history.
+  stmts.push(db.prepare('DELETE FROM segments WHERE ends_at < ?').bind(t - HISTORY_WINDOW_SEC));
 
   for (let i = 0; i < stmts.length; i += 40) {
     await db.batch(stmts.slice(i, i + 40));
@@ -235,6 +269,9 @@ export async function rebuildSchedule(db, env, { now, horizonSec = DEFAULT_HORIZ
     lastEnd: plan.rows.length ? plan.rows[plan.rows.length - 1].endsAt : null,
     capsulesAvailable: capsules.length,
     musicTracks: manifest.tracks.length,
+    analysisSlots: plan.analysisSlots,
+    analysisFrequency: settings.analysis_frequency || 'hourly',
+    analysisFormat: settings.analysis_format || 'dialogue',
   };
 
   await logEvent(

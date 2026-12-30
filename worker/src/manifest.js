@@ -43,6 +43,17 @@ export function emptyManifest() {
 const SAFE_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.(m4a|aac|mp3)$/i;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/;
 
+function safeHttpUrl(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  try {
+    const u = new URL(value.trim());
+    if (u.protocol === 'http:' || u.protocol === 'https:') return u.toString().slice(0, 500);
+  } catch {
+    // ignore invalid URL
+  }
+  return null;
+}
+
 /**
  * Validate and normalize a music manifest. Invalid tracks are dropped silently;
  * the manifest is untrusted JSON arriving through an authenticated endpoint or static file.
@@ -63,7 +74,8 @@ export function normalizeManifest(raw) {
     if (!Number.isFinite(duration) || duration < 8 || duration > 600) continue;
     const daypart = isValidDaypart(t.daypart) ? t.daypart : 'day';
     const title = cleanText(t.title, 120) || 'Без названия';
-    const subtitle = cleanText(t.subtitle, 160) || '';
+    const artist = cleanText(t.artist, 120);
+    const subtitle = cleanText(t.subtitle, 160) || artist;
     const genres = Array.isArray(t.genres)
       ? t.genres.map((g) => cleanText(g, 40)).filter(Boolean).slice(0, 6)
       : [];
@@ -71,17 +83,21 @@ export function normalizeManifest(raw) {
     tracks.push({
       id,
       title,
+      artist,
       subtitle,
       file,
       duration: Math.round(duration * 1000) / 1000,
       bpm: Number.isFinite(bpm) && bpm > 0 && bpm < 260 ? Math.round(bpm) : null,
       daypart,
       genres,
-      energy: t.energy == null ? null : Number(t.energy),
+      energy: Number.isFinite(Number(t.energy)) ? Number(t.energy) : null,
       lufs: t.lufs == null ? null : Number(t.lufs),
-      generatedAt: t.generatedAt ? String(t.generatedAt).slice(0, 40) : null,
-      source: t.source ? String(t.source).slice(0, 80) : 'ACE-Step 1.5',
-      license: t.license ? String(t.license).slice(0, 120) : 'AI-generated (ACE-Step 1.5, MIT)',
+      addedAt: t.addedAt || t.generatedAt ? String(t.addedAt || t.generatedAt).slice(0, 40) : null,
+      source: t.source ? cleanText(t.source, 80) : 'Jamendo',
+      sourceUrl: safeHttpUrl(t.sourceUrl),
+      license: t.license ? cleanText(t.license, 120) : '',
+      licenseUrl: safeHttpUrl(t.licenseUrl),
+      jamendoId: t.jamendoId ? String(t.jamendoId).slice(0, 40) : null,
     });
   }
   return {

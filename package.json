@@ -2,7 +2,7 @@
   "name": "tochka-zvuchit",
   "version": "1.0.0",
   "private": true,
-  "description": "Точка Звучит — автоматическое онлайн-радио tochka.by: новости + AI-музыка",
+  "description": "Точка Звучит — автоматическое онлайн-радио tochka.by: новости каждые 10 минут, разборы и лицензионная музыка",
   "type": "module",
   "scripts": {
     "test": "node --test",
