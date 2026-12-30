@@ -222,7 +222,7 @@ curl -I https://tochka-zvuchit.jam85.workers.dev/embed.js
 
 1. **Music pipeline** (`workflow_dispatch`, `limit=80`, `target=250`): скачивает и загружает первую партию лицензионных треков, публикует манифест и коммитит его. Повторяйте, пока в библиотеке не станет 250 треков (или дождитесь ежедневных запусков).
 2. **News pipeline** (`force=true` при необходимости): соберёт короткие/расширенные главные темы и дайджесты.
-3. **Analysis pipeline** (`force=true`): соберёт первый «Разбор» (если GitHub Models доступны).
+3. **Analysis pipeline** (`force=true`): соберёт первый «Разбор» через Workers AI (нужен только `PIPELINE_TOKEN`; при желании — Gemini/OpenRouter).
 4. Откройте `/admin/`, введите `ADMIN_TOKEN` и нажмите **«Запустить эфир»**.
 5. Проверьте `/`, `/admin/`, `/credits.html` и встроенный виджет.
 

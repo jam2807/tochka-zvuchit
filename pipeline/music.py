@@ -268,7 +268,7 @@ def _jamendo_fetch(client_id: str, *, tag: str, daypart: str, limit: int = 100, 
     ]
     url = JAMENDO_API + "?" + urllib.parse.urlencode(params)
     # api.http_request не печатает query string (client_id остаётся в секрете).
-    _, raw, _ = api.http_request(url, method="GET", timeout=60.0, attempts=3)
+    _, raw, _ = api.http_request(url, method="GET", timeout=30.0, attempts=2)
     try:
         data = json.loads(raw.decode("utf-8"))
     except Exception:
@@ -322,7 +322,8 @@ def discover_candidates(client_id: str, *, per_tag_limit: int = 100) -> dict[str
 def _download_candidate(cand: dict, *, raw_dir: Path) -> Path:
     raw_path = raw_dir / f"{cand['id']}.mp3"
     raw_path.parent.mkdir(parents=True, exist_ok=True)
-    data = api.http_get_bytes(cand["downloadUrl"], timeout=90.0, attempts=3)
+    # Медленные/зависшие URL Jamendo не должны блокировать батч: быстро отказываемся и берём следующий трек.
+    data = api.http_get_bytes(cand["downloadUrl"], timeout=35.0, attempts=2)
     if len(data) < MIN_DOWNLOAD_BYTES:
         raise RuntimeError(f"слишком маленький аудиофайл ({len(data)} байт)")
     tmp = raw_path.with_name(raw_path.name + ".part")
