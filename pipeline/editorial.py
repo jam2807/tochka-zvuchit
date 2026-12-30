@@ -580,7 +580,11 @@ def fetch_article_lead(link: str, *, timeout: float = 20.0) -> str:
         page = raw.decode("utf-8", errors="replace")
     except Exception:
         return ""
-    return extract_lead_from_html(page)
+    text = extract_lead_from_html(page)
+    if not text:
+        head = _clean_page_fragment(re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", page))[:180]
+        print(f"[editorial] страница {link[:90]}: {len(raw)} байт, лид не извлечён; начало: {head}", file=sys.stderr, flush=True)
+    return text
 
 
 def extract_context_from_html(page_html: str, *, max_chars: int = 2600) -> str:
@@ -627,7 +631,16 @@ def fetch_article_context(link: str, *, timeout: float = 20.0, max_chars: int = 
     except Exception as exc:  # noqa: BLE001
         print(f"[editorial] страница {link[:100]} недоступна: {str(exc)[:180]}", file=sys.stderr, flush=True)
         return ""
-    return extract_context_from_html(raw.decode("utf-8", errors="replace"), max_chars=max_chars)
+    page = raw.decode("utf-8", errors="replace")
+    text = extract_context_from_html(page, max_chars=max_chars)
+    if len(text) < 100:
+        head = _clean_page_fragment(re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", page))[:180]
+        print(
+            f"[editorial] страница {link[:90]}: {len(raw)} байт, текста {len(text)} зн.; начало: {head}",
+            file=sys.stderr,
+            flush=True,
+        )
+    return text
 
 
 def enrich_article_with_site(article: Article, *, cache: dict[str, str] | None = None) -> Article:

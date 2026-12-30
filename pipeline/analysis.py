@@ -438,7 +438,10 @@ def run(args: argparse.Namespace) -> int:
         if src is not None:
             sources.append(src)
         else:
-            _log(f"  недостаточно текста, пропускаю источник: {art.title[:70]}")
+            _log(
+                f"  недостаточно текста, пропускаю источник: {art.title[:70]} "
+                f"(лид {len(art.lead)} зн., контекст {len(ctx_cache.get(art.guid, ''))} зн.)"
+            )
     if len(sources) < 2:
         _log("После загрузки текстов осталось меньше двух источников — пропускаем разбор.")
         return 0
