@@ -1,0 +1,190 @@
+name: Music pipeline
+
+on:
+  schedule:
+    # Раз в сутки в 01:15 UTC (04:15 по Минску): один новый трек, ротация частей суток.
+    - cron: "15 1 * * *"
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "Сколько треков (пусто = авто: 10 при старте библиотеки или 1 в день)"
+        required: false
+        default: ""
+        type: string
+      dayparts:
+        description: "Части суток: all или morning,day,evening,attention,night (пусто = по плану)"
+        required: false
+        default: ""
+        type: string
+      duration:
+        description: "Длительность трека в секундах (30..600)"
+        required: false
+        default: "150"
+        type: string
+      salt:
+        description: "Соль для уникальности плана (необязательно)"
+        required: false
+        default: ""
+        type: string
+      auto_bootstrap:
+        description: "Автостарт библиотеки: 10 треков (по 2 на часть суток), пока настоящих треков меньше 5"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: music-pipeline
+  cancel-in-progress: false
+
+jobs:
+  music:
+    name: ACE-Step → ffmpeg → Pages → Worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PYTHONIOENCODING: utf-8
+      PIPELINE_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      WORKER_URL: ${{ vars.WORKER_URL }}
+      TZ_ASSETS_BASE: ${{ vars.ASSETS_BASE || 'https://tochka-zvuchit.pages.dev' }}
+      TZ_ACESTEP_SPACES: ${{ vars.TZ_ACESTEP_SPACES || 'Kansasfan/Ace-Step-v1.5,Blursed/Ace-Step-v1.5' }}
+      INPUT_COUNT: ${{ inputs.count }}
+      INPUT_DAYPARTS: ${{ inputs.dayparts }}
+      INPUT_DURATION: ${{ inputs.duration || '150' }}
+      INPUT_SALT: ${{ inputs.salt }}
+      INPUT_AUTO_BOOTSTRAP: ${{ github.event_name == 'schedule' || inputs.auto_bootstrap }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Check required configuration
+        shell: bash
+        run: |
+          missing=0
+          if [ -z "${PIPELINE_TOKEN:-}" ]; then
+            echo "::error::Не задан secret PIPELINE_TOKEN (Settings → Secrets and variables → Actions)"
+            missing=1
+          fi
+          if [ -z "${WORKER_URL:-}" ]; then
+            echo "::error::Не задана variable WORKER_URL (Settings → Secrets and variables → Actions → Variables)"
+            missing=1
+          fi
+          exit $missing
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pipeline/requirements.txt
+
+      - name: Setup Node (для wrangler pages deploy)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Ensure ffmpeg
+        shell: bash
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+
+      - name: Install Python dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r pipeline/requirements.txt
+
+      - name: Generate tracks
+        shell: bash
+        run: |
+          args=(generate)
+          if [ "${INPUT_AUTO_BOOTSTRAP:-false}" = "true" ]; then
+            args+=(--auto-bootstrap)
+          fi
+          if [ -n "${INPUT_COUNT:-}" ]; then
+            if ! [[ "$INPUT_COUNT" =~ ^[0-9]+$ ]]; then
+              echo "count должен быть целым числом" >&2
+              exit 2
+            fi
+            args+=(--count "$INPUT_COUNT")
+          fi
+          if [ -n "${INPUT_DAYPARTS:-}" ]; then
+            if ! [[ "$INPUT_DAYPARTS" =~ ^(all|morning|day|evening|attention|night)(,(morning|day|evening|attention|night))*$ ]]; then
+              echo "dayparts: ожидается all или список morning,day,evening,attention,night" >&2
+              exit 2
+            fi
+            args+=(--dayparts "$INPUT_DAYPARTS")
+          fi
+          if [ -n "${INPUT_DURATION:-}" ]; then
+            if ! [[ "$INPUT_DURATION" =~ ^[0-9]+$ ]]; then
+              echo "duration должен быть целым числом" >&2
+              exit 2
+            fi
+            args+=(--duration "$INPUT_DURATION")
+          fi
+          if [ -n "${INPUT_SALT:-}" ]; then
+            args+=(--salt "$INPUT_SALT")
+          fi
+          echo "Команда: python -m pipeline.music ${args[*]}"
+          python -X utf8 -m pipeline.music "${args[@]}"
+
+      - name: Commit and push generated music
+        id: commit
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add public/media/music public/music/manifest.json
+          if git diff --cached --quiet; then
+            echo "Нет изменений для коммита."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git commit -m "music: новые треки $(date -u +%Y-%m-%d)"
+          git pull --rebase --autostash origin main
+          git push origin HEAD:main
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Detect Cloudflare deploy secrets
+        id: cf
+        shell: bash
+        env:
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CF_API_TOKEN" ] && [ -n "$CF_ACCOUNT_ID" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Deploy Pages (Direct Upload)
+        # Нужен только если Pages не подключён к GitHub (Direct Upload).
+        # Для Git-интеграции не задавайте CLOUDFLARE_* в Actions или поставьте vars.CF_DIRECT_DEPLOY=0.
+        if: steps.cf.outputs.enabled == 'true' && vars.CF_DIRECT_DEPLOY != '0'
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npx --yes wrangler@4 pages deploy public \
+            --project-name=tochka-zvuchit \
+            --branch=main \
+            --commit-dirty=true
+
+      - name: Wait for Pages to serve new files
+        shell: bash
+        run: python -X utf8 -m pipeline.music wait --timeout 900 --interval 10
+
+      - name: Publish manifest to Worker
+        shell: bash
+        run: python -X utf8 -m pipeline.music publish

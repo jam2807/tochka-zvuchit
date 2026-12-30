@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "updatedAt": "2026-12-29T21:00:00Z",
+  "tracks": [
+    {
+      "id": "demo_morning_118",
+      "title": "Первый луч",
+      "subtitle": "Утро на Точке Звучит",
+      "file": "demo_morning_118.m4a",
+      "duration": 30.0,
+      "bpm": 118,
+      "daypart": "morning",
+      "genres": ["indie electronic", "nu-disco"],
+      "energy": 0.7,
+      "lufs": -16,
+      "generatedAt": "2026-12-29T21:00:00Z",
+      "source": "ACE-Step 1.5",
+      "license": "AI-generated (ACE-Step 1.5, MIT)",
+      "prompt": "Upbeat instrumental indie electronic groove for a morning radio music bed, 118 BPM, warm analog synth arpeggios, crisp drum machine, clean electric guitar riffs, optimistic and bright, no vocals."
+    }
+  ]
+}

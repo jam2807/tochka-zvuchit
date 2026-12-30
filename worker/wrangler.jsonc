@@ -1,0 +1,30 @@
+{
+  "$schema": "https://unpkg.com/wrangler@4/config-schema.json",
+  "name": "tochka-zvuchit-api",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "ASSETS_BASE": "https://tochka-zvuchit.pages.dev",
+    "GITHUB_REPO": "jam2807/tochka-zvuchit",
+    "GITHUB_REF": "main"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "tochka-zvuchit-db",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "CAPSULES",
+      "id": "00000000000000000000000000000000"
+    }
+  ]
+}

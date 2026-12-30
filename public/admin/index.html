@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Пульт редакции — Точка Звучит</title>
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#0033EF">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/admin/admin.css">
+</head>
+<body>
+  <!-- ======================= LOGIN ======================= -->
+  <div class="login-wrap" id="loginView">
+    <div class="login-card">
+      <a class="brand" href="/">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i></span>
+        <span><strong>Точка Звучит</strong><small>Портал, который звучит</small></span>
+      </a>
+      <h1>Пульт редакции</h1>
+      <p class="lead">Запуск эфира, аварийный режим, состояние расписания, очередь новостей и журнал событий. Доступ по токену <code>ADMIN_TOKEN</code>, который хранится только в секретах Cloudflare.</p>
+      <form id="loginForm" autocomplete="off" novalidate>
+        <div class="field">
+          <label for="loginToken">Токен администратора</label>
+          <input id="loginToken" name="token" type="password" placeholder="Введите ADMIN_TOKEN" autocomplete="current-password" spellcheck="false" required>
+        </div>
+        <label class="check"><input id="loginRemember" type="checkbox"> Запомнить на этом устройстве</label>
+        <div class="login-error" id="loginError" hidden role="alert"></div>
+        <button class="btn btn-primary btn-full" id="loginSubmit" type="submit">Войти в пульт</button>
+      </form>
+      <div class="login-foot">
+        <a href="/">← Открыть плеер</a>
+        <span>Токен не покидает этот браузер</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================= APP ======================= -->
+  <div class="app" id="appView" hidden>
+    <header class="topbar">
+      <div class="top-left">
+        <a class="brand" href="/">
+          <span class="brand-mark" aria-hidden="true"><i></i><i></i></span>
+          <span><strong>Точка Звучит</strong><small>Пульт редакции</small></span>
+        </a>
+        <span class="top-divider" aria-hidden="true"></span>
+        <span class="live-pill" id="topLivePill"><i aria-hidden="true"></i><span id="topLiveText">Загрузка…</span></span>
+        <span class="updated" id="updatedAt"></span>
+      </div>
+      <div class="top-right">
+        <button class="btn btn-sm btn-soft" id="btnRefreshTop" type="button">Обновить</button>
+        <a class="btn btn-sm btn-soft" href="/" target="_blank" rel="noopener">Плеер ↗</a>
+        <button class="btn btn-sm btn-soft" id="btnLogout" type="button">Выйти</button>
+      </div>
+    </header>
+
+    <div class="banner" id="banner" hidden role="status"></div>
+
+    <section class="hero-grid" aria-label="Управление эфиром">
+      <article class="card control-card">
+        <p class="kicker">Пульт эфира</p>
+        <div class="status-line">
+          <span class="status-dot" id="statusDot" aria-hidden="true"></span>
+          <h1 id="modeTitle">Загрузка…</h1>
+        </div>
+        <p class="control-sub" id="modeSub">Получаем состояние эфира с сервера.</p>
+        <div class="actions">
+          <button class="btn btn-primary" id="btnStart" type="button" hidden>Запустить эфир</button>
+          <button class="btn btn-danger" id="btnStop" type="button" hidden>Остановить эфир</button>
+          <button class="btn" id="btnRebuild" type="button">Пересобрать сетку</button>
+          <button class="btn btn-warn" id="btnEmergency" type="button">Аварийный режим</button>
+        </div>
+        <dl class="facts" id="factsList"></dl>
+        <div class="config-note" id="configNote" hidden></div>
+      </article>
+
+      <article class="card now-card">
+        <div class="card-head">
+          <div>
+            <p class="kicker">Сейчас в эфире</p>
+            <h2 id="nowTitle">—</h2>
+          </div>
+          <span class="chip" id="nowKind">—</span>
+        </div>
+        <p class="now-sub muted" id="nowSub">—</p>
+        <div class="progress" aria-hidden="true"><i id="progressBar"></i></div>
+        <div class="progress-meta">
+          <span id="progressLeft">—</span>
+          <span id="progressRight">—</span>
+        </div>
+        <ol class="items" id="blockItems" aria-label="Состав текущего отрезка"></ol>
+      </article>
+    </section>
+
+    <section class="stats-grid" aria-label="Сводка">
+      <article class="stat-card">
+        <div class="label">Очередь новостей</div>
+        <div class="value" id="statCapsulesValue">—</div>
+        <div class="sub" id="statCapsulesSub">—</div>
+        <div class="sub" id="statCapsulesFoot">—</div>
+      </article>
+      <article class="stat-card">
+        <div class="label">Музыкальная библиотека</div>
+        <div class="value" id="statMusicValue">—</div>
+        <div class="sub" id="statMusicSub">—</div>
+        <div class="sub" id="statMusicFoot">—</div>
+      </article>
+      <article class="stat-card">
+        <div class="label">Горизонт расписания</div>
+        <div class="value" id="statGridValue">—</div>
+        <div class="sub" id="statGridSub">—</div>
+        <div class="sub" id="statGridFoot">—</div>
+      </article>
+      <article class="stat-card">
+        <div class="label">Запуск новостей</div>
+        <div class="value" id="statDispatchValue">—</div>
+        <div class="sub" id="statDispatchSub">—</div>
+        <div class="sub" id="statDispatchFoot">—</div>
+      </article>
+    </section>
+
+    <section class="two-col">
+      <article class="card">
+        <div class="card-head-row">
+          <h3>Ближайшие отрезки</h3>
+          <span id="upcomingMeta">—</span>
+        </div>
+        <div class="table-wrap">
+          <table aria-label="Ближайшие отрезки эфира">
+            <thead>
+              <tr>
+                <th>Время</th>
+                <th>Часть суток</th>
+                <th>Слот</th>
+                <th>Речь в начале</th>
+                <th>Музыка</th>
+              </tr>
+            </thead>
+            <tbody id="upcomingBody"></tbody>
+          </table>
+        </div>
+        <div class="empty" id="upcomingEmpty" hidden>Будущих отрезков нет. Нажмите «Пересобрать сетку».</div>
+      </article>
+
+      <article class="card">
+        <div class="card-head-row">
+          <h3>Очередь капсул</h3>
+          <span id="queueMeta">—</span>
+        </div>
+        <div class="capsule-list" id="capsuleList"></div>
+      </article>
+    </section>
+
+    <section class="card" aria-label="Журнал событий" style="margin-bottom:16px">
+      <div class="card-head-row">
+        <h3>Журнал событий</h3>
+        <span id="eventsMeta">—</span>
+      </div>
+      <div class="events" id="eventsList"></div>
+    </section>
+
+    <p class="foot-note">Точка Звучит · пульт редакции · все действия выполняются через защищённый API Cloudflare Worker</p>
+  </div>
+
+  <!-- ======================= MODAL ======================= -->
+  <div class="modal-backdrop" id="modalBackdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" aria-describedby="modalText">
+      <h3 id="modalTitle">Подтвердите действие</h3>
+      <p id="modalText"></p>
+      <div class="modal-actions">
+        <button class="btn" id="modalCancel" type="button">Отмена</button>
+        <button class="btn btn-primary" id="modalConfirm" type="button">Подтвердить</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden role="status" aria-live="polite"></div>
+
+  <script src="/admin/admin.js" defer></script>
+</body>
+</html>

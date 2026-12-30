@@ -1,0 +1,436 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Точка Звучит — портал, который звучит</title>
+  <meta name="description" content="Точка Звучит — автоматическое онлайн-радио tochka.by: свежие новости портала и музыка, созданная нейросетью. Прямой эфир 24/7.">
+  <meta name="theme-color" content="#0033EF">
+  <meta property="og:title" content="Точка Звучит — портал, который звучит">
+  <meta property="og:description" content="Новости Точки.by и AI-музыка в прямом эфире 24/7. Нажмите Play — и вы на волне.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://tochka-zvuchit.pages.dev/">
+  <meta property="og:image" content="https://tochka-zvuchit.pages.dev/icon-512.png">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <style>
+    :root {
+      --blue: #0033EF;
+      --blue-deep: #0028C8;
+      --blue-soft: rgba(0, 51, 239, .08);
+      --lime: #C8FF3D;
+      --coral: #FF6B57;
+      --ink: #0A0D1A;
+      --muted: #5F677C;
+      --line: rgba(10, 13, 26, .10);
+      --bg: #F4F6FF;
+      --card: #ffffff;
+      --radius: 28px;
+      --shadow: 0 30px 80px -45px rgba(0, 51, 239, .45), 0 2px 10px rgba(10, 13, 26, .04);
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background:
+        radial-gradient(70% 55% at 100% 0%, rgba(0, 51, 239, .14) 0%, rgba(0, 51, 239, 0) 65%),
+        radial-gradient(45% 40% at 0% 20%, rgba(200, 255, 61, .22) 0%, rgba(200, 255, 61, 0) 70%),
+        var(--bg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif;
+      font-size: 16px;
+      line-height: 1.55;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+    a { color: var(--blue); }
+    a:focus-visible, button:focus-visible { outline: 3px solid var(--lime); outline-offset: 3px; }
+    .skip {
+      position: absolute; left: 12px; top: -60px; z-index: 20;
+      background: var(--ink); color: #fff; padding: 10px 16px; border-radius: 12px; font-weight: 700; text-decoration: none;
+      transition: top .15s ease;
+    }
+    .skip:focus { top: 12px; }
+    .wrap { width: min(1160px, 100% - 40px); margin: 0 auto; }
+    .topbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      padding: 22px 0;
+    }
+    .brand { display: inline-flex; align-items: center; gap: 11px; text-decoration: none; color: var(--ink); min-width: 0; }
+    .brand-mark { position: relative; width: 34px; height: 28px; flex: 0 0 34px; }
+    .brand-mark i { position: absolute; border-radius: 50%; display: block; }
+    .brand-mark i:first-child { width: 17px; height: 17px; left: 1px; top: 2px; background: var(--blue); }
+    .brand-mark i:last-child { width: 12px; height: 12px; right: 2px; bottom: 2px; background: var(--lime); box-shadow: 0 0 0 1px rgba(10, 13, 26, .14); }
+    .brand strong { font-size: 18px; font-weight: 800; letter-spacing: -.03em; white-space: nowrap; }
+    .brand small { display: block; font-size: 11.5px; color: var(--muted); font-weight: 500; margin-top: 1px; line-height: 1.2; }
+    .nav { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+    .nav a {
+      color: var(--ink); text-decoration: none; font-size: 13.5px; font-weight: 650; padding: 8px 13px; border-radius: 999px;
+      transition: background .15s ease, color .15s ease;
+    }
+    .nav a:hover { background: rgba(255, 255, 255, .85); color: var(--blue); }
+    .nav a.nav-admin { background: var(--ink); color: #fff; }
+    .nav a.nav-admin:hover { background: var(--blue); color: #fff; }
+    main { padding-bottom: 40px; }
+    .hero {
+      display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 520px); gap: 44px; align-items: center;
+      padding: 36px 0 64px;
+    }
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: 9px; padding: 7px 13px; border-radius: 999px;
+      background: rgba(255, 255, 255, .75); border: 1px solid var(--line); font-size: 12px; font-weight: 750;
+      letter-spacing: .02em; color: var(--ink); backdrop-filter: blur(8px);
+    }
+    .eyebrow i { width: 8px; height: 8px; border-radius: 50%; background: var(--coral); box-shadow: 0 0 0 4px rgba(255, 107, 87, .18); display: block; }
+    h1 {
+      margin: 20px 0 0; font-size: clamp(44px, 6.6vw, 86px); line-height: .96; letter-spacing: -.055em; font-weight: 850;
+    }
+    h1 span { color: var(--blue); }
+    .lead { margin: 22px 0 0; max-width: 540px; font-size: clamp(17px, 1.6vw, 20px); line-height: 1.5; color: #333A4F; }
+    .lead strong { color: var(--ink); font-weight: 750; }
+    .hero-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 28px; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 9px; padding: 13px 20px; border-radius: 999px;
+      font-weight: 750; font-size: 14px; text-decoration: none; border: 1px solid transparent; cursor: pointer; font-family: inherit;
+      transition: transform .15s ease, background .15s ease, box-shadow .15s ease;
+    }
+    .btn:hover { transform: translateY(-1px); }
+    .btn-primary { background: var(--blue); color: #fff; box-shadow: 0 16px 34px -16px rgba(0, 51, 239, .85); }
+    .btn-primary:hover { background: var(--blue-deep); }
+    .btn-ghost { background: rgba(255, 255, 255, .78); border-color: var(--line); color: var(--ink); }
+    .btn-ghost:hover { background: #fff; }
+    .hero-stats { display: flex; gap: 26px; flex-wrap: wrap; margin-top: 34px; }
+    .stat strong { display: block; font-size: 24px; line-height: 1.05; letter-spacing: -.03em; font-weight: 820; }
+    .stat span { display: block; font-size: 12.5px; color: var(--muted); margin-top: 5px; }
+    .player-card { position: relative; }
+    .player-card::before {
+      content: ""; position: absolute; inset: 18px -14px -18px 22px; z-index: -1; border-radius: 34px;
+      background: linear-gradient(135deg, rgba(0, 51, 239, .22), rgba(200, 255, 61, .34));
+      filter: blur(34px); opacity: .8;
+    }
+    .player-hint { margin: 16px 6px 0; font-size: 12.5px; color: var(--muted); text-align: center; }
+    section.block { padding: 34px 0 20px; }
+    .section-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; flex-wrap: wrap; margin-bottom: 22px; }
+    .kicker { font-size: 11.5px; font-weight: 800; letter-spacing: .13em; text-transform: uppercase; color: var(--blue); margin: 0 0 8px; }
+    h2 { margin: 0; font-size: clamp(28px, 3.8vw, 44px); line-height: 1.06; letter-spacing: -.04em; font-weight: 830; }
+    .section-sub { margin: 9px 0 0; color: var(--muted); max-width: 620px; font-size: 15px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+    .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; }
+    .card {
+      background: rgba(255, 255, 255, .82); border: 1px solid rgba(255, 255, 255, .9); box-shadow: var(--shadow);
+      border-radius: var(--radius); padding: 24px; backdrop-filter: blur(10px);
+    }
+    .card h3 { margin: 0 0 8px; font-size: 18px; letter-spacing: -.02em; font-weight: 780; }
+    .card p { margin: 0; color: var(--muted); font-size: 14px; }
+    .card .num {
+      display: inline-flex; align-items: center; justify-content: center; width: 38px; height: 38px; border-radius: 13px;
+      background: var(--blue-soft); color: var(--blue); font-weight: 820; font-size: 15px; margin-bottom: 14px;
+    }
+    .clock-strip { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; margin-bottom: 18px; }
+    .slot {
+      border-radius: 18px; padding: 14px 14px 13px; background: rgba(255, 255, 255, .78); border: 1px solid var(--line);
+      min-width: 0;
+    }
+    .slot b { display: block; font-size: 17px; letter-spacing: -.02em; }
+    .slot span { display: block; font-size: 12px; color: var(--muted); margin-top: 3px; }
+    .slot.is-talk { background: var(--blue); color: #fff; border-color: transparent; box-shadow: 0 16px 32px -20px rgba(0, 51, 239, .9); }
+    .slot.is-talk span { color: rgba(255, 255, 255, .78); }
+    .slot.is-music { background: rgba(200, 255, 61, .38); border-color: rgba(10, 13, 26, .06); }
+    .timeline { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; }
+    .part {
+      border-radius: 20px; padding: 16px; background: var(--card); border: 1px solid var(--line); min-width: 0;
+    }
+    .part time { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; background: var(--ink); color: #fff; font-size: 11.5px; font-weight: 750; letter-spacing: .02em; }
+    .part h4 { margin: 12px 0 4px; font-size: 15.5px; letter-spacing: -.015em; line-height: 1.25; }
+    .part p { margin: 0; font-size: 12.5px; color: var(--muted); line-height: 1.45; }
+    .part .bpm { display: inline-block; margin-top: 10px; font-size: 11px; font-weight: 750; color: var(--blue); background: var(--blue-soft); padding: 3px 8px; border-radius: 999px; }
+    .editorial-note {
+      margin-top: 18px; display: flex; gap: 14px; align-items: flex-start; padding: 18px 20px; border-radius: 22px;
+      background: rgba(10, 13, 26, .86); color: rgba(255, 255, 255, .86); font-size: 13.5px;
+    }
+    .editorial-note b { color: #fff; }
+    .editorial-note .lime-dot { flex: 0 0 10px; width: 10px; height: 10px; border-radius: 50%; background: var(--lime); margin-top: 7px; }
+    .steps { counter-reset: step; }
+    .step { position: relative; padding-top: 6px; }
+    .step::before {
+      counter-increment: step; content: counter(step, decimal-leading-zero);
+      display: inline-flex; align-items: center; justify-content: center; height: 30px; padding: 0 11px; border-radius: 999px;
+      background: var(--lime); color: var(--ink); font-size: 12px; font-weight: 820; margin-bottom: 14px;
+    }
+    .tech-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+    .tech-list span { font-size: 11.5px; font-weight: 700; color: var(--ink); background: rgba(10, 13, 26, .055); padding: 4px 9px; border-radius: 999px; }
+    .embed-card { padding: 26px; }
+    .snippet-tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+    .tab-btn {
+      border: 1px solid var(--line); background: rgba(255, 255, 255, .7); color: var(--ink); font-weight: 700; font-size: 12.5px;
+      padding: 8px 13px; border-radius: 999px; cursor: pointer; font-family: inherit;
+    }
+    .tab-btn[aria-selected="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }
+    .snippet {
+      position: relative; background: #0B1022; color: #E7ECFF; border-radius: 20px; padding: 18px 18px 16px; overflow: hidden;
+    }
+    .snippet pre {
+      margin: 0; overflow-x: auto; font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      white-space: pre; tab-size: 2; padding-bottom: 12px;
+    }
+    .snippet pre code { font: inherit; }
+    .snippet .copy-btn {
+      display: inline-flex; align-items: center; gap: 6px; background: rgba(255, 255, 255, .1); color: #fff; border: 1px solid rgba(255, 255, 255, .14);
+      padding: 7px 12px; border-radius: 10px; font-size: 12px; font-weight: 700; cursor: pointer; font-family: inherit;
+    }
+    .snippet .copy-btn:hover { background: rgba(255, 255, 255, .18); }
+    .snippet-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .snippet-foot span { font-size: 11.5px; color: rgba(231, 236, 255, .58); }
+    .opts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 14px; }
+    .opt { background: var(--blue-soft); border-radius: 16px; padding: 12px 14px; font-size: 12.5px; color: #2B3350; }
+    .opt b { display: block; color: var(--ink); font-size: 12.5px; margin-bottom: 2px; }
+    .opt code { font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--blue); }
+    footer {
+      margin-top: 54px; border-top: 1px solid var(--line); padding: 28px 0 46px; color: var(--muted); font-size: 13px;
+    }
+    .footer-in { display: flex; align-items: flex-start; justify-content: space-between; gap: 24px; flex-wrap: wrap; }
+    .footer-in p { margin: 6px 0 0; max-width: 620px; }
+    .footer-links { display: flex; gap: 16px; flex-wrap: wrap; }
+    .footer-links a { color: var(--ink); font-weight: 650; text-decoration: none; }
+    .footer-links a:hover { color: var(--blue); }
+    @media (max-width: 980px) {
+      .hero { grid-template-columns: 1fr; gap: 30px; padding-top: 20px; }
+      .player-card { max-width: 620px; }
+      .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .timeline { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+    @media (max-width: 720px) {
+      .topbar { padding: 16px 0; align-items: flex-start; }
+      .brand small { display: none; }
+      .nav a { padding: 7px 10px; font-size: 12.5px; }
+      .nav a:not(.nav-admin) { display: none; }
+      .clock-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .timeline { grid-template-columns: 1fr 1fr; }
+      .grid-2 { grid-template-columns: 1fr; }
+      .opts { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 520px) {
+      .wrap { width: min(1160px, 100% - 28px); }
+      .grid-4 { grid-template-columns: 1fr; }
+      .timeline { grid-template-columns: 1fr; }
+      .hero-stats { gap: 18px; }
+      .stat strong { font-size: 21px; }
+      .card { padding: 20px; border-radius: 22px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { transition: none !important; animation: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <a class="skip" href="#player">Перейти к плееру</a>
+
+  <div class="wrap">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Точка Звучит — на главную">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i></span>
+        <span><strong>Точка Звучит</strong><small>Портал, который звучит</small></span>
+      </a>
+      <nav class="nav" aria-label="Разделы страницы">
+        <a href="#player">Плеер</a>
+        <a href="#program">Программа</a>
+        <a href="#how">Как это сделано</a>
+        <a href="#embed">Встроить</a>
+        <a class="nav-admin" href="/admin/">Редакция</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero" aria-labelledby="hero-title">
+        <div>
+          <span class="eyebrow"><i aria-hidden="true"></i>Прямой эфир 24/7 · Минск</span>
+          <h1 id="hero-title">Точка <span>Звучит</span></h1>
+          <p class="lead">
+            Радио, которое собирает сам себя: <strong>свежие новости tochka.by</strong> и музыка, которую
+            <strong>нейросеть создаёт специально для эфира</strong>. Без ведущих, без пауз и без выходных.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#player">Слушать эфир</a>
+            <a class="btn btn-ghost" href="#embed">Встроить на свой сайт</a>
+          </div>
+          <div class="hero-stats" role="list">
+            <div class="stat" role="listitem"><strong>24/7</strong><span>эфир без остановок</span></div>
+            <div class="stat" role="listitem"><strong>10 мин</strong><span>шаг новостной сетки</span></div>
+            <div class="stat" role="listitem"><strong>0 ₽</strong><span>на хостинг и нейросети</span></div>
+            <div class="stat" role="listitem"><strong>AI</strong><span>голос и музыка</span></div>
+          </div>
+        </div>
+        <div class="player-card">
+          <div id="player" data-tochka-zvuchit data-layout="expanded" data-theme="light"></div>
+          <p class="player-hint">Нажмите Play — плеер сам подключится к текущей секунде эфира.</p>
+        </div>
+      </section>
+
+      <section class="block" id="program" aria-labelledby="program-title">
+        <div class="section-head">
+          <div>
+            <p class="kicker">Сетка вещания</p>
+            <h2 id="program-title">Каждые 10 минут — новый поворот</h2>
+            <p class="section-sub">Эфир разбит на десятиминутные отрезки, привязанные к часам Минска. Все слушатели слышат одну и ту же секунду.</p>
+          </div>
+        </div>
+        <div class="clock-strip" role="list" aria-label="Сетка каждого получаса">
+          <div class="slot is-talk" role="listitem"><b>:00</b><span>Дайджест • 50–70 с</span></div>
+          <div class="slot is-talk" role="listitem"><b>:10</b><span>Главная тема • 35–50 с</span></div>
+          <div class="slot is-music" role="listitem"><b>:20</b><span>Только музыка</span></div>
+          <div class="slot is-talk" role="listitem"><b>:30</b><span>Дайджест • 50–70 с</span></div>
+          <div class="slot is-talk" role="listitem"><b>:40</b><span>Главная тема • 35–50 с</span></div>
+          <div class="slot is-music" role="listitem"><b>:50</b><span>Только музыка</span></div>
+        </div>
+        <div class="timeline" aria-label="Музыкальные блоки дня">
+          <article class="part">
+            <time>07:00–10:00</time>
+            <h4>Утро на Точке Звучит</h4>
+            <p>Инди, ну-диско и мелодичный хаус для бодрого старта.</p>
+            <span class="bpm">110–122 BPM</span>
+          </article>
+          <article class="part">
+            <time>10:00–17:00</time>
+            <h4>День на Точке Звучит</h4>
+            <p>Инди-электроника, альт-поп, синтвейв и лоу-фай для работы.</p>
+            <span class="bpm">95–115 BPM</span>
+          </article>
+          <article class="part">
+            <time>17:00–20:00</time>
+            <h4>Вечерний драйв</h4>
+            <p>Драйвовый саунд для дороги домой.</p>
+            <span class="bpm">115–125 BPM</span>
+          </article>
+          <article class="part">
+            <time>20:00–23:00</time>
+            <h4>Точка внимания</h4>
+            <p>Спокойная музыка для вечера: инди, downtempo, лоу-фай.</p>
+            <span class="bpm">82–104 BPM</span>
+          </article>
+          <article class="part">
+            <time>23:00–07:00</time>
+            <h4>Ночная волна</h4>
+            <p>Эмбиент и лоу-фай до самого рассвета.</p>
+            <span class="bpm">68–98 BPM</span>
+          </article>
+        </div>
+        <div class="editorial-note">
+          <span class="lime-dot" aria-hidden="true"></span>
+          <div>
+            <b>Редакционный фильтр.</b> В эфир попадают только рубрики «Деньги», «Техника», «Драйв», «Спорт», «Туризм»,
+            «Дача», «Уик-энд», «Лайфстайл» и «Жизнь». Здоровье, астрология, политика, происшествия, трагедии и рекламные
+            материалы отсекаются автоматически. Тексты не переписываются нейросетью — только короткие шаблонные подводки.
+          </div>
+        </div>
+      </section>
+
+      <section class="block" id="how" aria-labelledby="how-title">
+        <div class="section-head">
+          <div>
+            <p class="kicker">Прозрачный конвейер</p>
+            <h2 id="how-title">Как это сделано</h2>
+            <p class="section-sub">Ни одного платного сервиса и ни одной кнопки «эфир» на сайте портала — только открытые технологии и один встроенный виджет.</p>
+          </div>
+        </div>
+        <div class="grid-4">
+          <article class="card steps">
+            <div class="step"><h3>Новости</h3></div>
+            <p>Каждые 10 минут портал отдаёт RSS-ленту. Материалы чистятся от HTML, проходят белый список рубрик и стоп-слова, дубли отсекаются по ссылке.</p>
+            <div class="tech-list"><span>RSS tochka.by</span><span>без LLM</span><span>стоп-слова</span></div>
+          </article>
+          <article class="card steps">
+            <div class="step"><h3>Голос</h3></div>
+            <p>Озвучка — локальная нейросеть Piper. Основной голос Дмитрий, запасной Денис. Под голосом тихо звучит музыкальная подложка.</p>
+            <div class="tech-list"><span>Piper TTS</span><span>CC0-датасеты</span><span>AAC 64 kbps</span></div>
+          </article>
+          <article class="card steps">
+            <div class="step"><h3>Музыка</h3></div>
+            <p>Инструментальные треки по 2–3 минуты генерирует открытая модель ACE-Step 1.5. Каждый проходит проверку на тишину, перегруз и громкость.</p>
+            <div class="tech-list"><span>ACE-Step 1.5</span><span>MIT</span><span>AAC 96 kbps</span></div>
+          </article>
+          <article class="card steps">
+            <div class="step"><h3>Эфир</h3></div>
+            <p>Cloudflare Worker собирает расписание по секундам и отдаёт его плееру. Начатый 10-минутный отрезок неизменен, а свежие новости попадают в следующий.</p>
+            <div class="tech-list"><span>Cloudflare Workers</span><span>D1</span><span>KV</span></div>
+          </article>
+        </div>
+      </section>
+
+      <section class="block" id="embed" aria-labelledby="embed-title">
+        <div class="section-head">
+          <div>
+            <p class="kicker">Виджет</p>
+            <h2 id="embed-title">Встроить на любую страницу</h2>
+            <p class="section-sub">Один тег — и на странице появляется плеер в изолированном Shadow DOM. Стили сайта не конфликтуют, а звук остаётся общим для всех слушателей.</p>
+          </div>
+        </div>
+        <div class="card embed-card">
+          <div class="snippet-tabs" role="tablist" aria-label="Варианты кода">
+            <button class="tab-btn" type="button" role="tab" aria-selected="true" data-tab="compact">Компактный виджет</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="bar">Строка-бар</button>
+            <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="iframe">Через iframe</button>
+          </div>
+
+          <div class="snippet" data-panel="compact">
+            <pre><code>&lt;div data-tochka-zvuchit data-layout="compact"&gt;&lt;/div&gt;
+&lt;script src="https://tochka-zvuchit.pages.dev/embed.js" async&gt;&lt;/script&gt;</code></pre>
+            <div class="snippet-foot">
+              <span>Работает на HTML-странице любого сайта или CMS.</span>
+              <button class="copy-btn" type="button" data-copy>Скопировать код</button>
+            </div>
+          </div>
+
+          <div class="snippet" data-panel="bar" hidden>
+            <pre><code>&lt;div data-tochka-zvuchit data-layout="bar" data-theme="auto"&gt;&lt;/div&gt;
+&lt;script src="https://tochka-zvuchit.pages.dev/embed.js" async&gt;&lt;/script&gt;</code></pre>
+            <div class="snippet-foot">
+              <span>Компактная горизонтальная полоса — удобно для шапки или подвала.</span>
+              <button class="copy-btn" type="button" data-copy>Скопировать код</button>
+            </div>
+          </div>
+
+          <div class="snippet" data-panel="iframe" hidden>
+            <pre><code>&lt;iframe src="https://tochka-zvuchit.pages.dev/widget-frame.html?layout=compact"
+        style="width:100%;max-width:440px;height:300px;border:0"
+        title="Точка Звучит — прямой эфир" loading="lazy"&gt;&lt;/iframe&gt;</code></pre>
+            <div class="snippet-foot">
+              <span>Запасной вариант, если на сайте запрещены сторонние скрипты.</span>
+              <button class="copy-btn" type="button" data-copy>Скопировать код</button>
+            </div>
+          </div>
+
+          <div class="opts">
+            <div class="opt"><b>Размер</b><code>data-layout</code>: compact, expanded или bar</div>
+            <div class="opt"><b>Тема</b><code>data-theme</code>: light, dark или auto</div>
+            <div class="opt"><b>Своя ссылка</b><code>data-home</code> — куда ведёт «Открыть плеер»</div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="footer-in">
+        <div>
+          <a class="brand" href="/" aria-label="Точка Звучит">
+            <span class="brand-mark" aria-hidden="true"><i></i><i></i></span>
+            <span><strong>Точка Звучит</strong><small>Портал, который звучит</small></span>
+          </a>
+          <p>Новости принадлежат их правообладателям, музыка сгенерирована моделью ACE-Step 1.5 (MIT). Эфир работает автоматически на бесплатных тарифах Cloudflare и GitHub Actions.</p>
+        </div>
+        <div class="footer-links">
+          <a href="https://tochka.by/" target="_blank" rel="noopener noreferrer">tochka.by</a>
+          <a href="#program">Программа</a>
+          <a href="#embed">Встроить</a>
+          <a href="/admin/">Редакция</a>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <script src="/embed.js" defer></script>
+  <script src="/site.js" defer></script>
+</body>
+</html>

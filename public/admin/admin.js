@@ -1,0 +1,833 @@
+/* Точка Звучит — пульт редакции. No dependencies, token never leaves this browser. */
+(function () {
+  'use strict';
+
+  var TOKEN_KEY = 'tz_admin_token';
+  // Replaced by scripts/set_endpoints.mjs with the Cloudflare Worker origin.
+  var DEFAULT_API_BASE = '__TZ_API_BASE__';
+  if (DEFAULT_API_BASE.indexOf('__TZ_') === 0) DEFAULT_API_BASE = '';
+  var API_BASE = String(window.TZ_API_BASE || DEFAULT_API_BASE || '').replace(/\/+$/, '');
+  var MONTHS = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
+  var DAYPART_SHORT = { morning: 'Утро', day: 'День', evening: 'Вечер', attention: 'Внимание', night: 'Ночь' };
+  var DAYPART_ORDER = ['morning', 'day', 'evening', 'attention', 'night'];
+
+  function $(id) { return document.getElementById(id); }
+
+  var loginView = $('loginView');
+  var loginForm = $('loginForm');
+  var loginToken = $('loginToken');
+  var loginRemember = $('loginRemember');
+  var loginError = $('loginError');
+  var loginSubmit = $('loginSubmit');
+
+  var appView = $('appView');
+  var topLivePill = $('topLivePill');
+  var topLiveText = $('topLiveText');
+  var updatedAtEl = $('updatedAt');
+  var btnRefreshTop = $('btnRefreshTop');
+  var btnLogout = $('btnLogout');
+  var banner = $('banner');
+
+  var statusDot = $('statusDot');
+  var modeTitle = $('modeTitle');
+  var modeSub = $('modeSub');
+  var btnStart = $('btnStart');
+  var btnStop = $('btnStop');
+  var btnRebuild = $('btnRebuild');
+  var btnEmergency = $('btnEmergency');
+  var factsList = $('factsList');
+  var configNote = $('configNote');
+
+  var nowTitle = $('nowTitle');
+  var nowKind = $('nowKind');
+  var nowSub = $('nowSub');
+  var progressBar = $('progressBar');
+  var progressLeft = $('progressLeft');
+  var progressRight = $('progressRight');
+  var blockItems = $('blockItems');
+
+  var statCapsulesValue = $('statCapsulesValue');
+  var statCapsulesSub = $('statCapsulesSub');
+  var statCapsulesFoot = $('statCapsulesFoot');
+  var statMusicValue = $('statMusicValue');
+  var statMusicSub = $('statMusicSub');
+  var statMusicFoot = $('statMusicFoot');
+  var statGridValue = $('statGridValue');
+  var statGridSub = $('statGridSub');
+  var statGridFoot = $('statGridFoot');
+  var statDispatchValue = $('statDispatchValue');
+  var statDispatchSub = $('statDispatchSub');
+  var statDispatchFoot = $('statDispatchFoot');
+
+  var upcomingMeta = $('upcomingMeta');
+  var upcomingBody = $('upcomingBody');
+  var upcomingEmpty = $('upcomingEmpty');
+  var queueMeta = $('queueMeta');
+  var capsuleList = $('capsuleList');
+  var eventsMeta = $('eventsMeta');
+  var eventsList = $('eventsList');
+
+  var modalBackdrop = $('modalBackdrop');
+  var modalTitle = $('modalTitle');
+  var modalText = $('modalText');
+  var modalCancel = $('modalCancel');
+  var modalConfirm = $('modalConfirm');
+  var toastEl = $('toast');
+
+  var token = '';
+  var state = null;
+  var skew = 0;
+  var busy = false;
+  var pollPending = false;
+  var lastStatusAt = 0;
+  var lastNowItemIdx = -2;
+  var itemEls = [];
+  var toastTimer = 0;
+  var modalResolve = null;
+
+  // ------------------------------------------------------------------ utils
+
+  function pad2(n) { return n < 10 ? '0' + n : '' + n; }
+
+  function nowSec() { return Date.now() / 1000 + skew; }
+
+  function minskParts(epoch) {
+    var d = new Date((Math.floor(epoch) + 3 * 3600) * 1000);
+    return { d: d.getUTCDate(), mo: d.getUTCMonth(), h: d.getUTCHours(), mi: d.getUTCMinutes(), s: d.getUTCSeconds() };
+  }
+
+  function fmtClock(epoch, withSeconds) {
+    var p = minskParts(epoch);
+    return pad2(p.h) + ':' + pad2(p.mi) + (withSeconds ? ':' + pad2(p.s) : '');
+  }
+
+  function fmtDateTime(epoch, withSeconds) {
+    var p = minskParts(epoch);
+    return p.d + ' ' + MONTHS[p.mo] + ', ' + fmtClock(epoch, withSeconds);
+  }
+
+  function fmtDur(sec) {
+    sec = Math.max(0, Math.round(Number(sec) || 0));
+    var m = Math.floor(sec / 60);
+    var s = sec % 60;
+    return m + ':' + pad2(s);
+  }
+
+  function fmtSpan(sec) {
+    sec = Math.max(0, Math.round(Number(sec) || 0));
+    var h = Math.floor(sec / 3600);
+    var m = Math.round((sec % 3600) / 60);
+    if (m === 60) { h += 1; m = 0; }
+    if (h > 0) return h + ' ч ' + pad2(m) + ' мин';
+    return m + ' мин';
+  }
+
+  function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+  function el(tag, cls, text) {
+    var n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = String(text);
+    return n;
+  }
+
+  function clear(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function safeHttpUrl(value) {
+    if (typeof value !== 'string' || !value) return '';
+    try {
+      var u = new URL(value);
+      return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function kindLabel(item) {
+    if (!item) return '—';
+    if (item.kind === 'speech') return item.capsuleKind === 'digest' ? 'Дайджест' : 'Главная тема';
+    if (item.kind === 'jingle') return 'Джингл';
+    return 'Музыка';
+  }
+
+  function kindClass(item) {
+    if (!item) return 'kind-off';
+    if (item.kind === 'speech') return 'kind-' + (item.capsuleKind === 'digest' ? 'digest' : 'main');
+    if (item.kind === 'jingle') return 'kind-jingle';
+    return 'kind-music';
+  }
+
+  function slotText(block) {
+    if (!block) return '—';
+    if (block.launch) return 'Старт эфира';
+    if (block.slot === 'digest') return 'Дайджест';
+    if (block.slot === 'main') return 'Главная тема';
+    return 'Музыка';
+  }
+
+  function findItemIndex(items, offset) {
+    if (!items || !items.length) return -1;
+    for (var i = 0; i < items.length; i++) {
+      var start = Number(items[i].startSec) || 0;
+      var end = start + (Number(items[i].duration) || 0);
+      if (offset >= start && offset < end) return i;
+    }
+    var last = items.length - 1;
+    if (offset >= (Number(items[last].startSec) || 0)) return last;
+    return 0;
+  }
+
+  function blockOffset(block, now) {
+    var dur = Number(block.durationSec) || 0;
+    return clamp(now - (Number(block.startsAt) || 0), 0, dur);
+  }
+
+  // ------------------------------------------------------------------ toast / banner / modal
+
+  function toast(message, type) {
+    toastEl.textContent = message;
+    toastEl.className = 'toast' + (type === 'warn' ? ' is-warn' : type === 'error' ? ' is-error' : '');
+    toastEl.hidden = false;
+    window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(function () { toastEl.hidden = true; }, type === 'error' ? 8000 : 6000);
+  }
+
+  function showBanner(message, isError) {
+    banner.textContent = message;
+    banner.className = 'banner' + (isError ? ' is-error' : '');
+    banner.hidden = false;
+  }
+
+  function hideBanner() { banner.hidden = true; }
+
+  function confirmDialog(opts) {
+    return new Promise(function (resolve) {
+      modalResolve = resolve;
+      modalTitle.textContent = opts.title || 'Подтвердите действие';
+      modalText.textContent = opts.text || '';
+      modalConfirm.textContent = opts.confirmLabel || 'Подтвердить';
+      modalConfirm.className = 'btn ' + (opts.danger ? 'btn-danger' : 'btn-primary');
+      modalCancel.textContent = opts.cancelLabel || 'Отмена';
+      modalBackdrop.hidden = false;
+      window.setTimeout(function () { modalConfirm.focus(); }, 20);
+    });
+  }
+
+  function closeModal(result) {
+    if (!modalResolve) return;
+    var resolve = modalResolve;
+    modalResolve = null;
+    modalBackdrop.hidden = true;
+    resolve(Boolean(result));
+  }
+
+  modalCancel.addEventListener('click', function () { closeModal(false); });
+  modalConfirm.addEventListener('click', function () { closeModal(true); });
+  modalBackdrop.addEventListener('click', function (ev) {
+    if (ev.target === modalBackdrop) closeModal(false);
+  });
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape' && !modalBackdrop.hidden) closeModal(false);
+  });
+
+  // ------------------------------------------------------------------ API
+
+  function api(path, opts) {
+    opts = opts || {};
+    var headers = { Accept: 'application/json' };
+    if (token) headers.Authorization = 'Bearer ' + token;
+    var init = { method: opts.method || 'GET', headers: headers, cache: 'no-store' };
+    if (opts.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(opts.body);
+    }
+    return fetch(API_BASE + path, init).then(function (res) {
+      return res.text().then(function (text) {
+        var data = null;
+        try { data = text ? JSON.parse(text) : null; } catch (e) { data = null; }
+        if (!res.ok) {
+          var err = new Error((data && data.message) || ('Ошибка сервера (' + res.status + ')'));
+          err.status = res.status;
+          err.code = data && data.error;
+          throw err;
+        }
+        if (data === null || typeof data !== 'object') throw new Error('Сервер вернул некорректный ответ');
+        return data;
+      });
+    });
+  }
+
+  function clearStoredToken() {
+    try { window.localStorage.removeItem(TOKEN_KEY); } catch (e) {}
+    try { window.sessionStorage.removeItem(TOKEN_KEY); } catch (e) {}
+  }
+
+  function storeToken(value, remember) {
+    clearStoredToken();
+    try {
+      if (remember) window.localStorage.setItem(TOKEN_KEY, value);
+      else window.sessionStorage.setItem(TOKEN_KEY, value);
+    } catch (e) {}
+  }
+
+  function readStoredToken() {
+    try {
+      return window.localStorage.getItem(TOKEN_KEY) || window.sessionStorage.getItem(TOKEN_KEY) || '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function showLoginError(message) {
+    loginError.textContent = message || '';
+    loginError.hidden = !message;
+  }
+
+  function showLogin() {
+    appView.hidden = true;
+    loginView.hidden = false;
+    state = null;
+    document.title = 'Вход — Точка Звучит';
+    window.setTimeout(function () { try { loginToken.focus(); } catch (e) {} }, 30);
+  }
+
+  function showApp() {
+    loginView.hidden = true;
+    showLoginError('');
+    appView.hidden = false;
+    document.title = 'Пульт редакции — Точка Звучит';
+  }
+
+  function handleAuthError(message) {
+    clearStoredToken();
+    token = '';
+    state = null;
+    showLogin();
+    showLoginError(message || 'Сессия истекла. Введите токен ещё раз.');
+  }
+
+  // ------------------------------------------------------------------ status & actions
+
+  function setBusy(value) {
+    busy = Boolean(value);
+    [btnStart, btnStop, btnRebuild, btnEmergency, btnRefreshTop].forEach(function (btn) {
+      btn.disabled = busy;
+    });
+  }
+
+  function applyStatus(data) {
+    state = data;
+    var serverNow = Number(data.now);
+    if (isFinite(serverNow)) skew = serverNow - Date.now() / 1000;
+    lastStatusAt = Date.now();
+    hideBanner();
+    renderAll();
+  }
+
+  function loadStatus(opts) {
+    opts = opts || {};
+    if (pollPending || !token) return Promise.resolve();
+    pollPending = true;
+    if (!opts.silent) btnRefreshTop.disabled = true;
+    return api('/api/admin/status')
+      .then(function (data) {
+        applyStatus(data);
+      })
+      .catch(function (err) {
+        if (err && err.status === 401) {
+          handleAuthError('Токен не подошёл или был изменён. Войдите снова.');
+          return;
+        }
+        if (!opts.silent) showBanner('Не удалось обновить состояние: ' + (err && err.message ? err.message : 'сеть недоступна'), true);
+      })
+      .then(function () {
+        pollPending = false;
+        if (!busy) btnRefreshTop.disabled = false;
+      });
+  }
+
+  function warningsFrom(res) {
+    var warns = [];
+    if (res && res.rebuild && res.rebuild.error) warns.push('расписание не пересобрано: ' + res.rebuild.error);
+    var d = res && res.dispatch;
+    if (d && !d.ok) {
+      if (d.skipped && d.reason === 'disabled') return warns;
+      if (d.skipped) warns.push(d.message || 'ручной запуск новостей не настроен');
+      else warns.push('запуск новостей в GitHub: ' + (d.message || 'ошибка'));
+    }
+    return warns;
+  }
+
+  function runAction(work, onOk) {
+    if (busy) return;
+    setBusy(true);
+    Promise.resolve()
+      .then(work)
+      .then(function (res) {
+        var warns = warningsFrom(res);
+        var message = onOk(res, warns);
+        if (warns.length) toast((message ? message + ' ' : '') + 'Замечание: ' + warns.join('; '), 'warn');
+        else if (message) toast(message, 'success');
+        return loadStatus({ silent: true });
+      })
+      .catch(function (err) {
+        if (err && err.status === 401) {
+          handleAuthError('Токен не подошёл. Войдите снова.');
+          return;
+        }
+        toast((err && err.message) || 'Не удалось выполнить действие', 'error');
+      })
+      .then(function () { setBusy(false); });
+  }
+
+  function onLoginSubmit(ev) {
+    ev.preventDefault();
+    var value = loginToken.value.trim();
+    if (!value) {
+      showLoginError('Введите токен администратора.');
+      loginToken.focus();
+      return;
+    }
+    showLoginError('');
+    loginSubmit.disabled = true;
+    loginSubmit.textContent = 'Проверяем…';
+    token = value;
+    api('/api/admin/status')
+      .then(function (data) {
+        storeToken(value, loginRemember.checked);
+        loginToken.value = '';
+        loginRemember.checked = false;
+        applyStatus(data);
+        showApp();
+      })
+      .catch(function (err) {
+        token = '';
+        if (err && err.status === 401) showLoginError('Неверный токен. Проверьте ADMIN_TOKEN и попробуйте снова.');
+        else showLoginError('Не удалось связаться с пультом: ' + (err && err.message ? err.message : 'сеть недоступна'));
+      })
+      .then(function () {
+        loginSubmit.disabled = false;
+        loginSubmit.textContent = 'Войти в пульт';
+      });
+  }
+
+  function onLogout() {
+    confirmDialog({
+      title: 'Выйти из пульта?',
+      text: 'Токен будет удалён из этого браузера. Эфир продолжит работать без изменений.',
+      confirmLabel: 'Выйти',
+    }).then(function (ok) {
+      if (!ok) return;
+      clearStoredToken();
+      token = '';
+      state = null;
+      showLogin();
+    });
+  }
+
+  function onRefresh() {
+    if (busy) return;
+    loadStatus({ silent: false });
+  }
+
+  function onStart() {
+    if (!state) return;
+    var emergencyNow = state.settings.enabled && state.settings.mode === 'emergency';
+    var body = emergencyNow ? { mode: 'live' } : {};
+    runAction(function () {
+      return api('/api/admin/start', { method: 'POST', body: body });
+    }, function (res) {
+      if (res.started) return 'Эфир запущен: звучит стартовый джингл, плееры подхватят его автоматически.';
+      if (emergencyNow) return 'Аварийный режим выключен — эфир вернулся к новостям и музыке.';
+      return 'Эфир уже идёт.';
+    });
+  }
+
+  function onStop() {
+    confirmDialog({
+      title: 'Остановить эфир?',
+      text: 'Публичные плееры покажут «Эфир скоро вернётся». Расписание, новости и музыка сохранятся — запустить эфир можно в любой момент.',
+      confirmLabel: 'Остановить эфир',
+      danger: true,
+    }).then(function (ok) {
+      if (!ok) return;
+      runAction(function () {
+        return api('/api/admin/stop', { method: 'POST', body: {} });
+      }, function () {
+        return 'Эфир остановлен.';
+      });
+    });
+  }
+
+  function onRebuild() {
+    runAction(function () {
+      return api('/api/admin/rebuild', { method: 'POST', body: {} });
+    }, function (res) {
+      var r = res.rebuild || {};
+      var text = 'Сетка пересобрана: ' + (r.built != null ? r.built : '?') + ' отрезков';
+      if (r.keptCurrent) text += ', текущий отрезок не тронут';
+      return text + '.';
+    });
+  }
+
+  function onEmergency() {
+    if (!state) return;
+    var live = state.settings.enabled;
+    var emergencyNow = live && state.settings.mode === 'emergency';
+    if (emergencyNow) {
+      runAction(function () {
+        return api('/api/admin/emergency', { method: 'POST', body: { enabled: false } });
+      }, function () {
+        return 'Аварийный режим выключен — эфир вернулся к новостям и музыке.';
+      });
+      return;
+    }
+    confirmDialog({
+      title: live ? 'Включить аварийный режим?' : 'Запустить только музыку?',
+      text: live
+        ? 'Эфир перейдёт на музыку без новостных капсул. Плееры подхватят изменение в течение минуты, расписание сохранится.'
+        : 'Эфир запустится сразу в аварийном режиме: только музыка, без новостей и стартового джингла.',
+      confirmLabel: live ? 'Только музыка' : 'Запустить музыку',
+    }).then(function (ok) {
+      if (!ok) return;
+      runAction(function () {
+        return api('/api/admin/emergency', { method: 'POST', body: { enabled: true } });
+      }, function (res) {
+        if (res.started) return 'Эфир запущен в аварийном режиме: только музыка.';
+        return 'Включён аварийный режим: в эфире только музыка.';
+      });
+    });
+  }
+
+  // ------------------------------------------------------------------ rendering
+
+  function renderAll() {
+    if (!state) return;
+    var settings = state.settings || {};
+    var live = Boolean(settings.enabled);
+    var emergency = live && settings.mode === 'emergency';
+    var liveState = state.state || {};
+    var block = liveState.block || null;
+    var config = state.config || {};
+    var now = nowSec();
+
+    // Top pill.
+    topLivePill.className = 'live-pill' + (emergency ? ' is-emergency' : live ? ' is-live' : '');
+    var launchActive = Boolean(block && block.launch);
+    topLiveText.textContent = emergency ? 'Аварийный режим' : live ? (launchActive ? 'Старт эфира' : 'В эфире') : 'Не в эфире';
+    updatedAtEl.textContent = 'Обновлено ' + fmtClock(now, true) + ' · Минск';
+
+    // Control card.
+    statusDot.className = 'status-dot' + (emergency ? ' is-emergency' : live ? ' is-live' : '');
+    if (!live) {
+      modeTitle.textContent = 'Эфир остановлен';
+      modeSub.textContent = 'Публичный плеер показывает заглушку «Эфир скоро вернётся». Нажмите «Запустить эфир» — слушатели услышат стартовый джингл и подхватят прямой эфир.';
+    } else if (emergency) {
+      modeTitle.textContent = 'Только музыка';
+      modeSub.textContent = 'Аварийный режим: новости отключены, звучит музыкальный нон-стоп. Вернуть полный эфир можно кнопкой «Вернуть полный эфир» или отключив аварийный режим.';
+    } else if (launchActive) {
+      modeTitle.textContent = 'Старт эфира';
+      modeSub.textContent = 'Звучит стартовый блок: джингл и музыкальная подложка. Затем плееры перейдут на ближайший десятиминутный отрезок полной сетки.';
+    } else {
+      modeTitle.textContent = 'Эфир идёт';
+      modeSub.textContent = 'Полный эфир: новости по сетке :00/:10/:30/:40 и AI-музыка. Начатый десятиминутный отрезок неизменен — свежие новости попадут в следующий.';
+    }
+
+    btnStart.hidden = live && !emergency;
+    btnStart.textContent = emergency ? 'Вернуть полный эфир' : 'Запустить эфир';
+    btnStop.hidden = !live;
+    btnEmergency.textContent = emergency ? 'Выключить аварийный режим' : 'Аварийный режим';
+    btnEmergency.className = 'btn btn-warn' + (emergency ? ' is-on' : '');
+    setBusy(busy);
+
+    // Facts.
+    clear(factsList);
+    var facts = [
+      ['Режим', emergency ? 'Аварийный (только музыка)' : live ? (launchActive ? 'Полный эфир · старт' : 'Полный эфир') : 'Остановлен'],
+      ['Запущен', settings.startedAt ? fmtDateTime(settings.startedAt) : '—'],
+      ['Часть суток', live && block ? (block.daypartTitle || DAYPART_SHORT[block.daypart] || '—') : '—'],
+      ['Текущий отрезок', live && block ? fmtClock(block.startsAt) + '–' + fmtClock(block.endsAt) + ' · ' + slotText(block) : '—'],
+      ['Резерв', live && block ? (block.emergency ? 'Аварийный режим' : block.launch ? 'Стартовый блок' : block.fallback ? 'Музыкальная заглушка' : 'Не используется') : '—'],
+      ['ID отрезка', live && block ? block.id : '—'],
+    ];
+    facts.forEach(function (pair) {
+      var row = el('div', 'fact');
+      row.appendChild(el('dt', '', pair[0]));
+      row.appendChild(el('dd', '', pair[1]));
+      factsList.appendChild(row);
+    });
+
+    if (config.githubConfigured) {
+      configNote.className = 'config-note is-ok';
+      configNote.textContent = 'GitHub Actions подключён (' + (config.repo || 'репозиторий') + '): запуск эфира и пересборка сетки вызывают news.yml.';
+    } else {
+      configNote.className = 'config-note';
+      configNote.textContent = 'Ручной запуск новостей из пульта отключён: не заданы секрет GITHUB_TOKEN и/или переменная GITHUB_REPO. Эфир и расписание работают, а новости приходят по расписанию GitHub Actions.';
+    }
+    configNote.hidden = false;
+
+    // Stats.
+    var caps = (state.queues && state.queues.capsules) || {};
+    statCapsulesValue.textContent = String(caps.total || 0);
+    statCapsulesSub.textContent = 'Дайджестов: ' + (caps.digest || 0) + ' · Главных тем: ' + (caps.main || 0);
+    statCapsulesFoot.textContent = 'Увидено материалов в базе: ' + (caps.seenCount || 0);
+
+    var manifest = state.manifest || {};
+    statMusicValue.textContent = String(manifest.trackCount || 0);
+    var mts = manifest.updatedAt ? Date.parse(manifest.updatedAt) : NaN;
+    statMusicSub.textContent = 'Всего ' + (manifest.totalMin || 0) + ' мин' + (isFinite(mts) ? ' · обновлено ' + fmtDateTime(mts / 1000) : '');
+    var by = manifest.byDaypart || {};
+    var parts = DAYPART_ORDER.filter(function (k) { return by[k]; }).map(function (k) { return DAYPART_SHORT[k] + ' ' + by[k]; });
+    statMusicFoot.textContent = parts.length ? 'Блоки: ' + parts.join(' · ') : 'Библиотека пуста — звучит резервный музыкальный луп';
+
+    var futureCount = Number(state.queues && state.queues.futureCount) || 0;
+    var lastEnd = state.queues && state.queues.lastSegmentEnd;
+    statGridValue.textContent = String(futureCount);
+    statGridValue.appendChild(el('small', '', 'отрезков'));
+    statGridSub.textContent = lastEnd ? 'Горизонт до ' + fmtDateTime(lastEnd) : 'Будущие отрезки ещё не собраны';
+    statGridFoot.textContent = lastEnd ? 'Запас вперёд: ' + fmtSpan(lastEnd - now) : 'Нажмите «Пересобрать сетку»';
+
+    var ld = state.lastDispatch || null;
+    if (!config.githubConfigured) {
+      statDispatchValue.textContent = 'Выкл';
+      statDispatchSub.textContent = config.repo ? 'Репозиторий: ' + config.repo : 'GITHUB_REPO не задана';
+      statDispatchFoot.textContent = 'Нужны секрет GITHUB_TOKEN и переменная GITHUB_REPO в Worker';
+    } else if (ld) {
+      statDispatchValue.textContent = ld.ok ? 'OK' : ld.skipped ? 'Пропуск' : 'Сбой';
+      statDispatchSub.textContent = 'Репозиторий: ' + (config.repo || '—');
+      statDispatchFoot.textContent = fmtDateTime(ld.at) + ' · ' + ld.workflow + (ld.ok ? ' запущен' : (ld.message ? ' · ' + ld.message : ' не запущен'));
+    } else {
+      statDispatchValue.textContent = 'Готов';
+      statDispatchSub.textContent = 'Репозиторий: ' + (config.repo || '—');
+      statDispatchFoot.textContent = 'Ручных запусков из пульта ещё не было';
+    }
+
+    // Now playing list.
+    clear(blockItems);
+    itemEls = [];
+    lastNowItemIdx = -2;
+    if (!liveState.live || !block || !Array.isArray(block.items) || !block.items.length) {
+      blockItems.appendChild(el('li', 'empty', 'Сейчас ничего не воспроизводится.'));
+      applyNowItem(-1);
+    } else {
+      block.items.forEach(function (item, idx) {
+        var li = el('li', 'item');
+        li.appendChild(el('span', 'item-time', fmtDur(item.startSec)));
+        var body = el('div', 'item-body');
+        body.appendChild(el('div', 'item-title', item.title || 'Без названия'));
+        var subParts = [kindLabel(item), fmtDur(item.duration)];
+        if (item.subtitle) subParts.push(item.subtitle);
+        if (item.loop) subParts.push('луп');
+        if (item.clipped) subParts.push('с затуханием');
+        body.appendChild(el('div', 'item-sub', subParts.join(' · ')));
+        li.appendChild(body);
+        var right = el('div', 'item-right');
+        right.appendChild(el('span', 'item-kind ' + kindClass(item)));
+        var link = safeHttpUrl(item.link);
+        if (link) {
+          var a = el('a', 'item-link', '↗');
+          a.href = link;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.setAttribute('aria-label', 'Открыть материал на сайте');
+          a.title = 'Открыть материал на сайте';
+          right.appendChild(a);
+        }
+        li.appendChild(right);
+        blockItems.appendChild(li);
+        itemEls.push(li);
+      });
+      applyNowItem(currentIndexForBlock(block));
+    }
+
+    renderUpcoming();
+    renderCapsules();
+    renderEvents();
+    updateNowProgress(true);
+  }
+
+  function currentIndexForBlock(block) {
+    if (!block || !Array.isArray(block.items) || !block.items.length) return -1;
+    return findItemIndex(block.items, blockOffset(block, nowSec()));
+  }
+
+  function applyNowItem(idx) {
+    var liveState = (state && state.state) || {};
+    var live = Boolean(state && state.settings && state.settings.enabled);
+    var block = live ? liveState.block : null;
+    var items = block && Array.isArray(block.items) ? block.items : [];
+    lastNowItemIdx = idx;
+
+    if (!block || idx < 0 || !items[idx]) {
+      nowKind.className = 'chip kind-off';
+      nowKind.textContent = live ? 'Ожидание' : 'Не в эфире';
+      nowTitle.textContent = live ? 'Эфир собирается' : 'Эфир остановлен';
+      nowSub.textContent = live
+        ? 'Сервер ещё не отдал текущий отрезок. Обновите состояние через несколько секунд.'
+        : ((liveState.message || 'Включите эфир, чтобы плееры начали вещание.'));
+      return;
+    }
+    var item = items[idx];
+    nowKind.className = 'chip ' + kindClass(item);
+    nowKind.textContent = kindLabel(item);
+    nowTitle.textContent = item.title || 'Без названия';
+    var bits = [];
+    if (item.subtitle) bits.push(item.subtitle);
+    if (block.daypartTitle) bits.push(block.daypartTitle);
+    bits.push(slotText(block));
+    bits.push(fmtClock(block.startsAt) + '–' + fmtClock(block.endsAt));
+    nowSub.textContent = bits.join(' · ');
+
+    for (var i = 0; i < itemEls.length; i++) {
+      if (i === idx) itemEls[i].classList.add('is-current');
+      else itemEls[i].classList.remove('is-current');
+      if (i < idx) itemEls[i].classList.add('is-past');
+      else itemEls[i].classList.remove('is-past');
+    }
+  }
+
+  function updateNowProgress(force) {
+    if (!state) return;
+    var now = nowSec();
+    var live = state.settings && state.settings.enabled;
+    var block = live ? state.state && state.state.block : null;
+    if (!block || !block.items || !block.items.length || !state.state.live) {
+      progressBar.style.width = '0%';
+      progressLeft.textContent = '00:00 прошло';
+      progressRight.textContent = '—';
+      return;
+    }
+    var dur = Number(block.durationSec) || 1;
+    var offset = clamp(now - (Number(block.startsAt) || 0), 0, dur);
+    var pct = clamp((offset / dur) * 100, 0, 100);
+    progressBar.style.width = pct.toFixed(2) + '%';
+    progressLeft.textContent = fmtDur(offset) + ' прошло';
+    progressRight.textContent = fmtDur(Math.max(0, dur - offset)) + ' осталось · до ' + fmtClock(block.endsAt);
+
+    var idx = findItemIndex(block.items, offset);
+    if (idx !== lastNowItemIdx) applyNowItem(idx);
+
+    // If the segment has just ended, ask the Worker for the next one.
+    if (now >= (Number(block.endsAt) || 0) + 0.4 && Date.now() - lastStatusAt > 4000 && !pollPending) {
+      loadStatus({ silent: true });
+    }
+  }
+
+  function renderUpcoming() {
+    clear(upcomingBody);
+    var list = (state.queues && state.queues.upcoming) || [];
+    var future = Number(state.queues && state.queues.futureCount) || 0;
+    var lastEnd = state.queues && state.queues.lastSegmentEnd;
+    upcomingMeta.textContent = list.length
+      ? 'Ближайшие ' + list.length + ' из ' + future + (lastEnd ? ' · горизонт до ' + fmtDateTime(lastEnd) : '')
+      : '—';
+    list.forEach(function (seg) {
+      var tr = el('tr');
+      tr.appendChild(el('td', 'nowrap', fmtClock(seg.startsAt) + '–' + fmtClock(seg.endsAt)));
+      tr.appendChild(el('td', '', seg.daypartTitle || DAYPART_SHORT[seg.daypart] || '—'));
+      tr.appendChild(el('td', '', seg.slotLabel || 'Музыка'));
+
+      var speechTd = el('td', 'speech-cell');
+      var speech = Array.isArray(seg.speech) ? seg.speech : [];
+      if (speech.length) {
+        speech.forEach(function (sp) {
+          speechTd.appendChild(el('span', '', (sp.kind === 'digest' ? 'Дайджест · ' : 'Главная тема · ') + (sp.title || '')));
+          speechTd.appendChild(el('small', '', fmtDur(sp.duration) + (sp.id ? ' · ' + sp.id : '')));
+        });
+      } else {
+        speechTd.appendChild(el('span', 'muted', '—'));
+      }
+      tr.appendChild(speechTd);
+      tr.appendChild(el('td', 'nowrap', String(seg.musicCount != null ? seg.musicCount : '—')));
+      upcomingBody.appendChild(tr);
+    });
+    upcomingEmpty.hidden = list.length > 0;
+  }
+
+  function renderCapsules() {
+    clear(capsuleList);
+    var caps = (state.queues && state.queues.capsules) || {};
+    var recent = Array.isArray(caps.recent) ? caps.recent : [];
+    queueMeta.textContent = (caps.total || 0) + ' активных · ' + (caps.seenCount || 0) + ' увидено';
+    if (!recent.length) {
+      capsuleList.appendChild(el('div', 'empty', 'Капсул пока нет. Первый запуск news.yml добавит в эфир дайджест и главную тему.'));
+      return;
+    }
+    recent.forEach(function (c) {
+      var row = el('div', 'capsule');
+      var left = el('div');
+      left.appendChild(el('div', 'capsule-title', c.title || 'Без названия'));
+      var meta = el('div', 'capsule-meta');
+      meta.appendChild(el('span', 'mini-chip' + (c.kind === 'main' ? ' main' : ''), c.kind === 'digest' ? 'Дайджест' : 'Главная тема'));
+      if (c.rubric) meta.appendChild(el('span', '', c.rubric));
+      if (c.voice) meta.appendChild(el('span', '', 'голос: ' + c.voice));
+      meta.appendChild(el('span', '', fmtDur(c.duration)));
+      if (c.createdAt) meta.appendChild(el('span', '', fmtDateTime(c.createdAt)));
+      if (c.sourcesCount) meta.appendChild(el('span', '', 'источников: ' + c.sourcesCount));
+      var link = safeHttpUrl(c.link);
+      if (link) {
+        var a = el('a', '', 'Материал ↗');
+        a.href = link;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
+        meta.appendChild(a);
+      }
+      left.appendChild(meta);
+      row.appendChild(left);
+      capsuleList.appendChild(row);
+    });
+  }
+
+  function renderEvents() {
+    clear(eventsList);
+    var list = Array.isArray(state.events) ? state.events : [];
+    eventsMeta.textContent = list.length ? 'Последние ' + list.length + ' событий' : '—';
+    if (!list.length) {
+      eventsList.appendChild(el('div', 'empty', 'Событий пока нет.'));
+      return;
+    }
+    list.forEach(function (ev) {
+      var row = el('div', 'event');
+      row.title = 'Источник: ' + (ev.source || 'system');
+      row.appendChild(el('span', 'event-time', fmtDateTime(ev.ts, true)));
+      var lvl = ['info', 'warn', 'error'].indexOf(ev.level) >= 0 ? ev.level : 'info';
+      row.appendChild(el('span', 'level ' + lvl, lvl === 'info' ? 'инфо' : lvl === 'warn' ? 'внимание' : 'ошибка'));
+      row.appendChild(el('span', 'event-msg', ev.message || ''));
+      eventsList.appendChild(row);
+    });
+  }
+
+  // ------------------------------------------------------------------ timers & boot
+
+  window.setInterval(function () {
+    if (document.visibilityState !== 'visible' || appView.hidden || !state) return;
+    updateNowProgress(false);
+  }, 250);
+
+  window.setInterval(function () {
+    if (document.visibilityState !== 'visible' || appView.hidden || !token) return;
+    loadStatus({ silent: true });
+  }, 15000);
+
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible' && token && !appView.hidden) loadStatus({ silent: true });
+  });
+
+  loginForm.addEventListener('submit', onLoginSubmit);
+  btnLogout.addEventListener('click', onLogout);
+  btnRefreshTop.addEventListener('click', onRefresh);
+  btnStart.addEventListener('click', onStart);
+  btnStop.addEventListener('click', onStop);
+  btnRebuild.addEventListener('click', onRebuild);
+  btnEmergency.addEventListener('click', onEmergency);
+
+  token = readStoredToken();
+  if (token) {
+    showApp();
+    loadStatus({ silent: false });
+  } else {
+    showLogin();
+  }
+})();

@@ -1,0 +1,434 @@
+"""Озвучка текста через Piper CLI: голос dmitri, запасной — denis.
+
+Пакеты Python piper не используются (на Windows они падают). Скачиваем
+официальный релиз Piper и голоса rhasspy/piper-voices, конфиг голоса чистим
+от многокодовых фонем, из-за которых падает русский dmitri.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import wave
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from . import api, config
+from .textnorm import normalize_for_tts, split_tts_lines
+
+PRIMARY_VOICE = "dmitri"
+FALLBACK_VOICE = "denis"
+VALID_VOICES = ("dmitri", "denis")
+
+PIPER_RELEASE = "2023.11.14-2"
+PIPER_LINUX_URL = (
+    f"https://github.com/rhasspy/piper/releases/download/{PIPER_RELEASE}/piper_linux_x86_64.tar.gz"
+)
+PIPER_WINDOWS_URL = (
+    f"https://github.com/rhasspy/piper/releases/download/{PIPER_RELEASE}/piper_windows_amd64.zip"
+)
+VOICE_BASE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/ru/ru_RU"
+
+
+class SpeechError(RuntimeError):
+    pass
+
+
+def _log(message: str) -> None:
+    print(f"[speech] {message}", file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------------------
+# Piper binary provisioning
+# ---------------------------------------------------------------------------
+
+
+def _find_espeak_data(exe_dir: Path) -> Path | None:
+    candidates = [
+        exe_dir / "espeak-ng-data",
+        exe_dir.parent / "espeak-ng-data",
+        exe_dir / "piper" / "espeak-ng-data",
+    ]
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def _find_binary(root: Path, names: tuple[str, ...]) -> Path | None:
+    for name in names:
+        direct = root / name
+        if direct.is_file():
+            return direct
+    for p in root.rglob("*"):
+        if p.is_file() and p.name in names:
+            return p
+    return None
+
+
+def _download_file(url: str, dest: Path, *, min_size: int = 1024, timeout: float = 300.0) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    if part.exists():
+        try:
+            part.unlink()
+        except OSError:
+            pass
+    data = api.http_get_bytes(url, timeout=timeout, attempts=3)
+    if len(data) < min_size:
+        raise SpeechError(f"Скачанный файл слишком мал ({len(data)} байт): {url[:120]}")
+    part.write_bytes(data)
+    os.replace(part, dest)
+
+
+def _safe_extract_tar(archive: Path, dest: Path) -> None:
+    dest_resolved = dest.resolve()
+    with tarfile.open(archive, "r:gz") as tf:
+        members = []
+        for member in tf.getmembers():
+            target = (dest / member.name).resolve()
+            if not str(target).startswith(str(dest_resolved) + os.sep) and target != dest_resolved:
+                raise SpeechError("Архив Piper содержит подозрительный путь")
+            if member.issym() or member.islnk():
+                raise SpeechError("Архив Piper содержит ссылку — распаковка отменена")
+            members.append(member)
+        tf.extractall(dest, members=members)
+
+
+def _safe_extract_zip(archive: Path, dest: Path) -> None:
+    dest_resolved = dest.resolve()
+    with zipfile.ZipFile(archive) as zf:
+        for info in zf.infolist():
+            target = (dest / info.filename).resolve()
+            if not str(target).startswith(str(dest_resolved) + os.sep) and target != dest_resolved:
+                raise SpeechError("Архив Piper содержит подозрительный путь")
+        zf.extractall(dest)
+
+
+def ensure_piper(override: str | None = None) -> tuple[Path, Path | None]:
+    """Возвращает (путь к piper, путь к espeak-ng-data или None)."""
+    override = (override if override is not None else config.piper_bin_override()).strip()
+    if override:
+        exe = Path(override)
+        if not exe.is_file():
+            found = shutil.which(override)
+            if not found:
+                raise SpeechError(f"PIPER_BIN не найден: {override}")
+            exe = Path(found)
+        exe = exe.resolve()
+        return exe, _find_espeak_data(exe.parent)
+
+    cache = config.cache_dir()
+    is_win = os.name == "nt"
+    root = cache / ("piper-win" if is_win else "piper-linux")
+    names = ("piper.exe",) if is_win else ("piper",)
+    existing = _find_binary(root, names) if root.is_dir() else None
+    if existing:
+        return existing, _find_espeak_data(existing.parent)
+
+    url = PIPER_WINDOWS_URL if is_win else PIPER_LINUX_URL
+    _log(f"Скачиваю Piper {PIPER_RELEASE} для {os.name}…")
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="tzpiper_", dir=str(cache)) as tmp:
+        tmp_path = Path(tmp)
+        archive = tmp_path / ("piper.zip" if is_win else "piper.tar.gz")
+        _download_file(url, archive, min_size=1_000_000, timeout=300.0)
+        extract_dir = tmp_path / "extract"
+        extract_dir.mkdir()
+        if is_win:
+            _safe_extract_zip(archive, extract_dir)
+        else:
+            _safe_extract_tar(archive, extract_dir)
+        exe = _find_binary(extract_dir, names)
+        if not exe:
+            raise SpeechError("В архиве Piper не найден исполняемый файл")
+        # Переносим содержимое каталога с бинарником в постоянный кэш.
+        src_root = exe.parent
+        for item in src_root.iterdir():
+            target = root / item.name
+            if target.exists():
+                if target.is_dir():
+                    shutil.rmtree(target, ignore_errors=True)
+                else:
+                    target.unlink(missing_ok=True)
+            shutil.move(str(item), str(target))
+    final_exe = _find_binary(root, names)
+    if not final_exe:
+        raise SpeechError("Не удалось установить Piper в кэш")
+    if not is_win:
+        try:
+            final_exe.chmod(final_exe.stat().st_mode | 0o111)
+        except OSError:
+            pass
+    return final_exe, _find_espeak_data(final_exe.parent)
+
+
+# ---------------------------------------------------------------------------
+# Voices
+# ---------------------------------------------------------------------------
+
+
+def _voice_urls(voice: str) -> tuple[str, str]:
+    base = f"{VOICE_BASE_URL}/{voice}/medium/ru_RU-{voice}-medium"
+    return base + ".onnx", base + ".onnx.json"
+
+
+def _sanitize_voice_config(raw_path: Path, out_path: Path) -> None:
+    """Убирает из phoneme_id_map ключи длиннее одного символа (aɪ, aʊ, …)."""
+    try:
+        data = json.loads(raw_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise SpeechError(f"Некорректный JSON конфига голоса {raw_path.name}: {exc}") from None
+    pm = data.get("phoneme_id_map")
+    changed = False
+    if isinstance(pm, dict):
+        filtered = {k: v for k, v in pm.items() if isinstance(k, str) and len(k) == 1}
+        if len(filtered) != len(pm):
+            changed = True
+        data["phoneme_id_map"] = filtered
+    # Всегда пишем заново, чтобы файл был валидным и без старых поломок.
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(out_path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    os.replace(tmp, out_path)
+    if changed:
+        _log(f"Конфиг голоса {raw_path.name} очищен от многокодовых фонем")
+
+
+def ensure_voice(voice: str = PRIMARY_VOICE, *, voices_dir: str | os.PathLike[str] | None = None) -> tuple[Path, Path]:
+    """Гарантирует наличие модели и очищенного конфига. Возвращает (model, config)."""
+    if voice not in VALID_VOICES:
+        raise SpeechError(f"Неизвестный голос: {voice}")
+    vdir = Path(voices_dir) if voices_dir is not None else config.voices_dir()
+    vdir.mkdir(parents=True, exist_ok=True)
+    model_name = f"ru_RU-{voice}-medium.onnx"
+    raw_cfg_name = model_name + ".json"
+    model_path = vdir / model_name
+    raw_cfg = vdir / raw_cfg_name
+    clean_cfg = vdir / f"ru_RU-{voice}-medium.tz.json"
+
+    model_url, cfg_url = _voice_urls(voice)
+    if not (model_path.is_file() and model_path.stat().st_size > 1_000_000):
+        _log(f"Скачиваю голос {voice} (модель ~63 МБ)…")
+        _download_file(model_url, model_path, min_size=1_000_000, timeout=600.0)
+    if not (raw_cfg.is_file() and raw_cfg.stat().st_size > 500):
+        _log(f"Скачиваю конфиг голоса {voice}…")
+        _download_file(cfg_url, raw_cfg, min_size=500, timeout=120.0)
+    _sanitize_voice_config(raw_cfg, clean_cfg)
+    return model_path, clean_cfg
+
+
+# ---------------------------------------------------------------------------
+# Synthesis
+# ---------------------------------------------------------------------------
+
+
+def _run_piper_line(
+    exe: Path,
+    espeak_data: Path | None,
+    model: Path,
+    cfg: Path,
+    text: str,
+    out_wav: Path,
+    *,
+    length_scale: float,
+    timeout: float,
+) -> None:
+    cmd = [
+        str(exe),
+        "-m",
+        str(model),
+        "-c",
+        str(cfg),
+        "-f",
+        str(out_wav),
+        "-q",
+        "--length_scale",
+        f"{length_scale:.3f}",
+    ]
+    if espeak_data is not None:
+        cmd += ["--espeak_data", str(espeak_data)]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=(text + "\n").encode("utf-8"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(exe.parent),
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise SpeechError(f"Piper не ответил за {timeout:.0f} с") from None
+    except OSError as exc:
+        raise SpeechError(f"Не удалось запустить Piper: {exc}") from None
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace")
+        tail = " | ".join(line.strip() for line in err.strip().splitlines()[-3:])
+        raise SpeechError(f"Piper завершился с кодом {proc.returncode}: {tail[:300]}")
+    if not out_wav.is_file() or out_wav.stat().st_size < 200:
+        raise SpeechError("Piper не создал WAV-файл")
+
+
+def _concat_wavs(parts: list[Path], out_path: Path, *, gap_sec: float = 0.16, lead_sec: float = 0.12, tail_sec: float = 0.42) -> float:
+    params: tuple[int, int, int, int, str, str] | None = None
+    chunks: list[bytes] = []
+    for idx, part in enumerate(parts):
+        with wave.open(str(part), "rb") as wf:
+            p = wf.getparams()
+            base = (p.nchannels, p.sampwidth, p.framerate)
+            if params is None:
+                params = (p.nchannels, p.sampwidth, p.framerate, 0, p.comptype, p.compname)
+            elif (params[0], params[1], params[2]) != base:
+                raise SpeechError("Несовместимые параметры WAV от Piper")
+            frames = wf.readframes(p.nframes)
+        if not frames:
+            continue
+        if idx > 0:
+            silence_bytes = int(params[2] * gap_sec) * params[0] * params[1]
+            chunks.append(b"\x00" * silence_bytes)
+        chunks.append(frames)
+    if params is None or not chunks:
+        raise SpeechError("Piper вернул пустое аудио")
+    nch, sw, rate, _, comp, compname = params
+    lead = b"\x00" * (int(rate * lead_sec) * nch * sw)
+    tail = b"\x00" * (int(rate * tail_sec) * nch * sw)
+    data = lead + b"".join(chunks) + tail
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(out_path), "wb") as out:
+        out.setnchannels(nch)
+        out.setsampwidth(sw)
+        out.setframerate(rate)
+        out.setcomptype(comp, compname)
+        out.writeframes(data)
+    duration = len(data) / float(rate * nch * sw)
+    return duration
+
+
+def _synth_with_voice(
+    *,
+    voice: str,
+    lines: list[str],
+    exe: Path,
+    espeak_data: Path | None,
+    voices_dir: Path,
+    work_dir: Path,
+    out_path: Path,
+    length_scale: float,
+    timeout: float,
+) -> float:
+    model, cfg = ensure_voice(voice, voices_dir=voices_dir)
+    parts: list[Path] = []
+    for i, line in enumerate(lines):
+        part = work_dir / f"{voice}_{i:03d}.wav"
+        _run_piper_line(
+            exe,
+            espeak_data,
+            model,
+            cfg,
+            line,
+            part,
+            length_scale=length_scale,
+            timeout=timeout,
+        )
+        parts.append(part)
+    try:
+        return _concat_wavs(parts, out_path)
+    finally:
+        for p in parts:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+def synthesize(
+    text: str,
+    *,
+    voice: str = PRIMARY_VOICE,
+    fallback: str = FALLBACK_VOICE,
+    out_path: str | os.PathLike[str] | None = None,
+    work_dir: str | os.PathLike[str] | None = None,
+    voices_dir: str | os.PathLike[str] | None = None,
+    piper_bin: str | None = None,
+    length_scale: float = 0.95,
+    timeout: float = 240.0,
+    normalize: bool = True,
+) -> dict[str, Any]:
+    """Озвучивает текст. При сбое основного голоса переключается на запасной.
+
+    Возвращает ``{"path", "voice", "fallbackUsed", "duration", "lines", "chars"}``.
+    """
+    source = normalize_for_tts(text) if normalize else (text or "").strip()
+    lines = split_tts_lines(source)
+    if not lines:
+        raise SpeechError("Пустой текст для озвучки")
+
+    exe, espeak_data = ensure_piper(piper_bin)
+    vdir = Path(voices_dir) if voices_dir is not None else config.voices_dir()
+
+    cleanup_work = False
+    if work_dir is not None:
+        wdir = Path(work_dir)
+        wdir.mkdir(parents=True, exist_ok=True)
+        run_dir = Path(tempfile.mkdtemp(prefix="tts_", dir=str(wdir)))
+    else:
+        run_dir = Path(tempfile.mkdtemp(prefix="tztts_"))
+        cleanup_work = True
+
+    if out_path is None:
+        out = Path(tempfile.mkstemp(prefix="tzvoice_", suffix=".wav")[1])
+    else:
+        out = Path(out_path).resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+
+    candidates = [voice]
+    if fallback and fallback != voice:
+        candidates.append(fallback)
+    elif voice != PRIMARY_VOICE and voice != FALLBACK_VOICE:
+        candidates.append(FALLBACK_VOICE)
+    # Если запрошен denis, всё равно не пробуем dmitri: пользователь явно выбрал голос.
+    errors: list[str] = []
+    used_voice = ""
+    duration = 0.0
+    try:
+        for cand in candidates:
+            try:
+                duration = _synth_with_voice(
+                    voice=cand,
+                    lines=lines,
+                    exe=exe,
+                    espeak_data=espeak_data,
+                    voices_dir=vdir,
+                    work_dir=run_dir,
+                    out_path=out,
+                    length_scale=length_scale,
+                    timeout=timeout,
+                )
+                used_voice = cand
+                break
+            except Exception as exc:  # noqa: BLE001 — нужна попытка запасного голоса
+                errors.append(f"{cand}: {exc}")
+                if cand != candidates[-1]:
+                    _log(f"Голос {cand} недоступен ({str(exc)[:180]}), пробую {candidates[-1]}")
+        if not used_voice:
+            raise SpeechError("Не удалось озвучить текст: " + "; ".join(errors))
+    finally:
+        if cleanup_work:
+            shutil.rmtree(run_dir, ignore_errors=True)
+        else:
+            shutil.rmtree(run_dir, ignore_errors=True)
+
+    return {
+        "path": str(out),
+        "voice": used_voice,
+        "fallbackUsed": used_voice != voice,
+        "duration": round(duration, 3),
+        "lines": len(lines),
+        "chars": len(source),
+    }

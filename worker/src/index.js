@@ -1,0 +1,829 @@
+// Точка Звучит — Cloudflare Worker API
+// Public: /api/health, /api/now, /api/audio/capsule/:id.m4a
+// Admin (ADMIN_TOKEN): /api/admin/status|start|stop|rebuild|emergency
+// Pipeline (PIPELINE_TOKEN): /api/pipeline/check|ingest|rebuild|music|report
+
+import { isAdmin, isPipeline, randomId } from './auth.js';
+import { dispatchWorkflow } from './github.js';
+import {
+  CORS_HEADERS,
+  HttpError,
+  corsHeaders,
+  errorJson,
+  json,
+  methodNotAllowed,
+  preflight,
+  readJson,
+} from './http.js';
+import {
+  STATION,
+  assetsBase,
+  buildNowResponse,
+  getManifest,
+  getSettings,
+  insertLaunchSegment,
+  logEvent,
+  rebuildSchedule,
+  setSetting,
+  setSettings,
+  storeManifest,
+} from './store.js';
+import { manifestSummary, normalizeManifest } from './manifest.js';
+import { extractSpeech, parsePayload } from './schedule.js';
+import { DAYPARTS, SEGMENT_SEC, slotLabel } from './time.js';
+
+const VERSION = '1.0.0';
+const SEGMENT_LIMIT_INGEST = 6;
+
+export default {
+  async fetch(request, env, ctx) {
+    try {
+      return await handleRequest(request, env, ctx);
+    } catch (err) {
+      if (err instanceof HttpError) {
+        return errorJson(err.status, err.code, err.message, err.details);
+      }
+      console.error('unhandled error', err && err.stack ? err.stack : err);
+      return errorJson(500, 'server_error', 'Внутренняя ошибка сервера');
+    }
+  },
+};
+
+async function handleRequest(request, env) {
+  const url = new URL(request.url);
+  const method = request.method.toUpperCase();
+  if (method === 'OPTIONS') return preflight();
+
+  const path = url.pathname.replace(/\/+$/, '') || '/';
+
+  if (path === '/' && method === 'GET') {
+    return json({ name: 'Точка Звучит API', version: VERSION, station: STATION });
+  }
+
+  if (path === '/api/health' && method === 'GET') {
+    return json({ ok: true, version: VERSION, now: Math.floor(Date.now() / 1000), station: STATION.name });
+  }
+
+  if (path === '/api/now') {
+    if (method !== 'GET') return methodNotAllowed('GET, OPTIONS');
+    try {
+      const data = await buildNowResponse(env.DB, env, Math.floor(Date.now() / 1000));
+      return json(data);
+    } catch (err) {
+      console.error('now failed', err && err.stack ? err.stack : err);
+      return errorJson(503, 'state_unavailable', 'Эфир временно недоступен');
+    }
+  }
+
+  if (path.startsWith('/api/audio/capsule/')) {
+    if (method !== 'GET' && method !== 'HEAD') return methodNotAllowed('GET, HEAD, OPTIONS');
+    return handleCapsuleAudio(request, env, path);
+  }
+
+  // ---------- Pipeline API ----------
+  if (path === '/api/pipeline/check') {
+    if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
+    await requirePipeline(request, env);
+    return handlePipelineCheck(request, env);
+  }
+  if (path === '/api/pipeline/ingest') {
+    if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
+    await requirePipeline(request, env);
+    return handlePipelineIngest(request, env);
+  }
+  if (path === '/api/pipeline/rebuild') {
+    if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
+    if (!(await isPipeline(request, env)) && !(await isAdmin(request, env))) {
+      return errorJson(401, 'unauthorized', 'Нужен PIPELINE_TOKEN или ADMIN_TOKEN');
+    }
+    return handlePipelineRebuild(request, env);
+  }
+  if (path === '/api/pipeline/music') {
+    if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
+    await requirePipeline(request, env);
+    return handlePipelineMusic(request, env);
+  }
+  if (path === '/api/pipeline/report') {
+    if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
+    await requirePipeline(request, env);
+    return handlePipelineReport(request, env);
+  }
+
+  // ---------- Admin API ----------
+  if (path === '/api/admin/status') {
+    if (method !== 'GET') return methodNotAllowed('GET, OPTIONS');
+    await requireAdmin(request, env);
+    return handleAdminStatus(request, env);
+  }
+  if (path === '/api/admin/start') {
+    if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
+    await requireAdmin(request, env);
+    return handleAdminStart(request, env);
+  }
+  if (path === '/api/admin/stop') {
+    if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
+    await requireAdmin(request, env);
+    return handleAdminStop(request, env);
+  }
+  if (path === '/api/admin/rebuild') {
+    if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
+    await requireAdmin(request, env);
+    return handleAdminRebuild(request, env);
+  }
+  if (path === '/api/admin/emergency') {
+    if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
+    await requireAdmin(request, env);
+    return handleAdminEmergency(request, env);
+  }
+
+  return errorJson(404, 'not_found', 'Маршрут не найден');
+}
+
+async function requireAdmin(request, env) {
+  if (!(await isAdmin(request, env))) {
+    throw new HttpError(401, 'unauthorized', 'Неверный или отсутствующий токен администратора');
+  }
+}
+
+async function requirePipeline(request, env) {
+  if (!(await isPipeline(request, env))) {
+    throw new HttpError(401, 'unauthorized', 'Неверный или отсутствующий PIPELINE_TOKEN');
+  }
+}
+
+function nowSec() {
+  return Math.floor(Date.now() / 1000);
+}
+
+// ---------------------------------------------------------------------------
+// Audio (KV + HTTP Range)
+// ---------------------------------------------------------------------------
+
+function parseRange(header, size) {
+  if (!header) return null;
+  const m = /^bytes=(\d*)-(\d*)$/.exec(String(header).trim());
+  if (!m || (m[1] === '' && m[2] === '')) return 'invalid';
+  let start;
+  let end;
+  if (m[1] === '') {
+    const suffix = Number(m[2]);
+    if (!Number.isFinite(suffix) || suffix <= 0) return 'invalid';
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(m[1]);
+    end = m[2] === '' ? size - 1 : Math.min(Number(m[2]), size - 1);
+  }
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= size || start < 0) return 'invalid';
+  return { start, end };
+}
+
+async function handleCapsuleAudio(request, env, path) {
+  const m = /^\/api\/audio\/capsule\/([A-Za-z0-9_-]{1,80})\.m4a$/.exec(path);
+  if (!m) return errorJson(404, 'not_found', 'Капсула не найдена');
+  if (!env.CAPSULES) return errorJson(503, 'kv_unavailable', 'Хранилище аудио не настроено');
+  const id = m[1];
+  let buf;
+  try {
+    buf = await env.CAPSULES.get(`capsule:${id}`, 'arrayBuffer');
+  } catch (err) {
+    console.error('kv get failed', err && err.message ? err.message : err);
+    return errorJson(503, 'kv_unavailable', 'Хранилище аудио временно недоступно');
+  }
+  if (!buf) return errorJson(404, 'not_found', 'Капсула не найдена');
+
+  const bytes = new Uint8Array(buf);
+  const size = bytes.byteLength;
+  const baseHeaders = corsHeaders({
+    'Content-Type': 'audio/mp4',
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'public, max-age=31536000, immutable',
+    'Cross-Origin-Resource-Policy': 'cross-origin',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Disposition': 'inline',
+  });
+  const range = parseRange(request.headers.get('Range'), size);
+  const isHead = request.method.toUpperCase() === 'HEAD';
+
+  if (range === 'invalid') {
+    return new Response(null, {
+      status: 416,
+      headers: corsHeaders({ ...baseHeaders, 'Content-Range': `bytes */${size}`, 'Cache-Control': 'no-store' }),
+    });
+  }
+  if (range) {
+    const chunk = bytes.subarray(range.start, range.end + 1);
+    const headers = {
+      ...baseHeaders,
+      'Content-Range': `bytes ${range.start}-${range.end}/${size}`,
+      'Content-Length': String(chunk.byteLength),
+    };
+    return new Response(isHead ? null : chunk, { status: 206, headers });
+  }
+  return new Response(isHead ? null : bytes, {
+    status: 200,
+    headers: { ...baseHeaders, 'Content-Length': String(size) },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// GitHub workflow dispatch
+// ---------------------------------------------------------------------------
+
+async function dispatchAndRecord(db, env, workflow, inputs, now) {
+  const result = await dispatchWorkflow(env, workflow, inputs);
+  const record = {
+    at: now,
+    workflow,
+    ok: Boolean(result.ok),
+    skipped: Boolean(result.skipped),
+    status: result.status ?? null,
+    message: result.message || null,
+    reason: result.reason || null,
+  };
+  try {
+    await setSetting(db, 'last_dispatch', JSON.stringify(record), now);
+  } catch {
+    // non-critical
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Admin handlers
+// ---------------------------------------------------------------------------
+
+async function handleAdminStart(request, env) {
+  const db = env.DB;
+  const body = await readJson(request, 16 * 1024);
+  const now = nowSec();
+  const settings = await getSettings(db);
+  const wasEnabled = settings.enabled === '1';
+  const wantEmergency = body.emergency === true || body.mode === 'emergency';
+  let mode;
+  let launch = null;
+
+  if (!wasEnabled) {
+    mode = wantEmergency ? 'emergency' : 'live';
+    if (!wantEmergency) {
+      launch = await insertLaunchSegment(db, env, now);
+    }
+    await setSettings(
+      db,
+      [
+        ['enabled', '1'],
+        ['mode', mode],
+        ['started_at', String(now)],
+      ],
+      now,
+    );
+  } else {
+    if (wantEmergency) mode = 'emergency';
+    else if (body.mode === 'live') mode = 'live';
+    else mode = settings.mode === 'emergency' ? 'emergency' : 'live';
+    if (mode !== (settings.mode || 'live')) {
+      await setSettings(db, [['mode', mode]], now);
+    }
+  }
+
+  await logEvent(
+    db,
+    {
+      source: 'admin',
+      level: 'info',
+      message: !wasEnabled
+        ? `Эфир запущен (${mode === 'emergency' ? 'аварийный режим' : 'полный эфир'})`
+        : 'Команда «Запустить эфир» при уже работающем эфире',
+      data: { wasEnabled, mode, launchId: launch?.id || null },
+    },
+    now,
+  );
+
+  let rebuild = null;
+  try {
+    rebuild = await rebuildSchedule(db, env, { now, source: 'admin-start' });
+  } catch (err) {
+    console.error('rebuild after start failed', err && err.message ? err.message : err);
+    rebuild = { error: String(err?.message || err).slice(0, 240) };
+  }
+
+  const dispatch =
+    body.dispatch === false
+      ? { ok: false, skipped: true, reason: 'disabled', message: 'Запуск новостей отключён параметром запроса' }
+      : await dispatchAndRecord(db, env, 'news.yml', { reason: 'admin-start' }, now);
+
+  return json({
+    ok: true,
+    started: !wasEnabled,
+    alreadyLive: wasEnabled,
+    mode,
+    launch: launch ? { id: launch.id, startsAt: launch.startsAt, endsAt: launch.endsAt } : null,
+    rebuild,
+    dispatch,
+  });
+}
+
+async function handleAdminStop(request, env) {
+  const db = env.DB;
+  const now = nowSec();
+  const settings = await getSettings(db);
+  await setSettings(db, [['enabled', '0']], now);
+  await logEvent(
+    db,
+    {
+      source: 'admin',
+      level: 'warn',
+      message: 'Эфир остановлен',
+      data: { wasEnabled: settings.enabled === '1' },
+    },
+    now,
+  );
+  return json({ ok: true, live: false, mode: 'off', message: 'Эфир остановлен' });
+}
+
+async function handleAdminRebuild(request, env) {
+  const db = env.DB;
+  const body = await readJson(request, 16 * 1024);
+  const now = nowSec();
+  const rebuild = await rebuildSchedule(db, env, { now, source: 'admin-rebuild', horizonSec: 24 * 3600 });
+  let dispatch = null;
+  if (body.dispatch !== false) {
+    dispatch = await dispatchAndRecord(db, env, 'news.yml', { reason: 'admin-rebuild' }, now);
+  }
+  return json({ ok: true, rebuild, dispatch });
+}
+
+async function handleAdminEmergency(request, env) {
+  const db = env.DB;
+  const body = await readJson(request, 16 * 1024);
+  if (typeof body.enabled !== 'boolean') {
+    throw new HttpError(400, 'invalid_request', 'Поле enabled должно быть true или false');
+  }
+  const now = nowSec();
+  const settings = await getSettings(db);
+  const wasEnabled = settings.enabled === '1';
+
+  if (body.enabled) {
+    const entries = [['mode', 'emergency']];
+    if (!wasEnabled) {
+      entries.push(['enabled', '1'], ['started_at', String(now)]);
+    }
+    await setSettings(db, entries, now);
+    await logEvent(
+      db,
+      {
+        source: 'admin',
+        level: 'warn',
+        message: wasEnabled ? 'Включён аварийный режим: только музыка' : 'Эфир запущен сразу в аварийном режиме: только музыка',
+        data: { wasEnabled },
+      },
+      now,
+    );
+    let rebuild = null;
+    try {
+      rebuild = await rebuildSchedule(db, env, { now, source: 'admin-emergency' });
+    } catch (err) {
+      rebuild = { error: String(err?.message || err).slice(0, 240) };
+    }
+    return json({ ok: true, enabled: true, mode: 'emergency', started: !wasEnabled, rebuild });
+  }
+
+  await setSettings(db, [['mode', 'live']], now);
+  await logEvent(
+    db,
+    {
+      source: 'admin',
+      level: 'info',
+      message: 'Аварийный режим выключен, эфир возвращается к обычной сетке',
+      data: { wasEnabled },
+    },
+    now,
+  );
+  let rebuild = null;
+  try {
+    rebuild = await rebuildSchedule(db, env, { now, source: 'admin-emergency-off' });
+  } catch (err) {
+    rebuild = { error: String(err?.message || err).slice(0, 240) };
+  }
+  let dispatch = null;
+  if (wasEnabled) {
+    dispatch = await dispatchAndRecord(db, env, 'news.yml', { reason: 'emergency-off' }, now);
+  }
+  return json({ ok: true, enabled: wasEnabled, mode: 'live', rebuild, dispatch });
+}
+
+function summaryOfSegmentRow(row) {
+  const payload = parsePayload(row.payload) || {};
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  const speech = items
+    .filter((i) => i && i.kind === 'speech')
+    .map((i) => ({ id: i.capsuleId, kind: i.capsuleKind, title: i.title, duration: i.duration }));
+  return {
+    id: row.id,
+    startsAt: Number(row.starts_at),
+    endsAt: Number(row.ends_at),
+    kind: row.kind,
+    daypart: payload.daypart || null,
+    daypartTitle: DAYPARTS[payload.daypart]?.title || null,
+    slot: payload.slot || 'music',
+    slotLabel: slotLabel(payload.slot),
+    speech,
+    musicCount: items.filter((i) => i && i.kind === 'music').length,
+    totalItems: items.length,
+  };
+}
+
+async function handleAdminStatus(request, env) {
+  const db = env.DB;
+  const now = nowSec();
+
+  const settings = await getSettings(db);
+  const state = await buildNowResponse(db, env, now);
+
+  let currentItemId = null;
+  let currentItemIndex = -1;
+  if (state.block && Array.isArray(state.block.items)) {
+    const off = state.block.offsetSec;
+    currentItemIndex = state.block.items.findIndex(
+      (it) => off >= Number(it.startSec) && off < Number(it.startSec) + Number(it.duration),
+    );
+    if (currentItemIndex >= 0) currentItemId = state.block.items[currentItemIndex].id || null;
+  }
+
+  const recentRes = await db
+    .prepare(
+      `SELECT id, kind, title, rubric, voice, duration, link, sources, created_at, published_at
+       FROM capsules WHERE active = 1 ORDER BY created_at DESC LIMIT 12`,
+    )
+    .all();
+  const recentCapsules = (recentRes.results || []).map((c) => {
+    let sources = [];
+    try {
+      sources = JSON.parse(c.sources || '[]');
+    } catch {
+      sources = [];
+    }
+    return {
+      id: c.id,
+      kind: c.kind,
+      title: c.title,
+      rubric: c.rubric || null,
+      voice: c.voice || null,
+      duration: Number(c.duration),
+      link: c.link || null,
+      sourcesCount: Array.isArray(sources) ? sources.length : 0,
+      createdAt: Number(c.created_at),
+      publishedAt: c.published_at ? Number(c.published_at) : null,
+    };
+  });
+
+  const countsRes = await db
+    .prepare(
+      `SELECT
+         SUM(CASE WHEN kind = 'digest' THEN 1 ELSE 0 END) AS digests,
+         SUM(CASE WHEN kind = 'main' THEN 1 ELSE 0 END) AS mains,
+         COUNT(*) AS total
+       FROM capsules WHERE active = 1`,
+    )
+    .first();
+  const seenRow = await db.prepare('SELECT COUNT(*) AS n FROM seen').first();
+
+  const upcomingRes = await db
+    .prepare(
+      `SELECT id, starts_at, ends_at, kind, payload FROM segments
+       WHERE kind = 'regular' AND starts_at > ? ORDER BY starts_at ASC LIMIT 8`,
+    )
+    .bind(now)
+    .all();
+  const upcoming = (upcomingRes.results || []).map(summaryOfSegmentRow);
+
+  const futureRow = await db
+    .prepare(`SELECT COUNT(*) AS n, MAX(ends_at) AS max_end FROM segments WHERE kind = 'regular' AND starts_at > ?`)
+    .bind(now)
+    .first();
+
+  const eventsRes = await db
+    .prepare('SELECT id, ts, source, level, message, data FROM events ORDER BY id DESC LIMIT 15')
+    .all();
+  const events = (eventsRes.results || []).map((e) => ({
+    id: e.id,
+    ts: Number(e.ts),
+    source: e.source,
+    level: e.level,
+    message: e.message,
+    data: e.data || null,
+  }));
+
+  let manifest = { tracks: [] };
+  try {
+    manifest = await getManifest(db, env, settings);
+  } catch {
+    manifest = { tracks: [] };
+  }
+
+  let lastDispatch = null;
+  if (settings.last_dispatch) {
+    try {
+      lastDispatch = JSON.parse(settings.last_dispatch);
+    } catch {
+      lastDispatch = null;
+    }
+  }
+
+  return json({
+    ok: true,
+    now,
+    version: VERSION,
+    settings: {
+      enabled: settings.enabled === '1',
+      mode: settings.mode === 'emergency' ? 'emergency' : 'live',
+      startedAt: settings.started_at ? Number(settings.started_at) : null,
+    },
+    state: { ...state, currentItemId, currentItemIndex },
+    queues: {
+      capsules: {
+        digest: Number(countsRes?.digests || 0),
+        main: Number(countsRes?.mains || 0),
+        total: Number(countsRes?.total || 0),
+        seenCount: Number(seenRow?.n || 0),
+        recent: recentCapsules,
+      },
+      upcoming,
+      futureCount: Number(futureRow?.n || 0),
+      lastSegmentEnd: futureRow?.max_end != null ? Number(futureRow.max_end) : null,
+    },
+    manifest: manifestSummary(manifest),
+    events,
+    config: {
+      githubConfigured: Boolean(env.GITHUB_TOKEN && env.GITHUB_REPO),
+      repo: env.GITHUB_REPO || null,
+      assetsBase: assetsBase(env),
+      version: VERSION,
+    },
+    lastDispatch,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline handlers
+// ---------------------------------------------------------------------------
+
+async function handlePipelineCheck(request, env) {
+  const body = await readJson(request, 256 * 1024);
+  const raw = Array.isArray(body.guids) ? body.guids : [];
+  if (raw.length > 200) throw new HttpError(400, 'too_many_guids', 'Не больше 200 guid за запрос');
+  const guids = [...new Set(raw.map((g) => String(g || '').trim()).filter((g) => g && g.length <= 500))];
+
+  const seen = new Set();
+  const db = env.DB;
+  for (let i = 0; i < guids.length; i += 40) {
+    const chunk = guids.slice(i, i + 40);
+    const placeholders = chunk.map(() => '?').join(',');
+    const res = await db
+      .prepare(`SELECT guid FROM seen WHERE guid IN (${placeholders})`)
+      .bind(...chunk)
+      .all();
+    for (const row of res.results || []) seen.add(row.guid);
+  }
+
+  // Recent capsules help the pipeline avoid rebuilding an identical digest and
+  // let it inspect what is already on air. Tokens never appear in this payload.
+  const recentRes = await db
+    .prepare(
+      `SELECT id, kind, title, sources, created_at
+       FROM capsules WHERE active = 1 ORDER BY created_at DESC LIMIT 12`,
+    )
+    .all();
+  const recent = (recentRes.results || []).map((row) => {
+    let guids = [];
+    try {
+      const parsed = JSON.parse(row.sources || '[]');
+      if (Array.isArray(parsed)) guids = parsed.map((s) => (s && s.guid ? String(s.guid) : '')).filter(Boolean);
+    } catch {
+      guids = [];
+    }
+    return {
+      id: row.id,
+      kind: row.kind,
+      title: row.title,
+      sourceGuids: guids,
+      createdAt: Number(row.created_at),
+    };
+  });
+
+  return json({ ok: true, new: guids.filter((g) => !seen.has(g)), seenCount: seen.size, recent });
+}
+
+function cleanString(value, maxLen) {
+  if (value == null) return '';
+  return String(value).replace(/\s+/g, ' ').trim().slice(0, maxLen);
+}
+
+function safeHttpUrl(value) {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  try {
+    const u = new URL(value.trim());
+    if (u.protocol === 'http:' || u.protocol === 'https:') return u.toString().slice(0, 500);
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function decodeBase64Audio(input) {
+  if (typeof input !== 'string') throw new HttpError(400, 'invalid_audio', 'Не передано аудио капсулы');
+  const clean = input.replace(/^data:audio\/[a-z0-9.+-]+;base64,/i, '').replace(/\s+/g, '');
+  if (clean.length < 200 || clean.length > 2_400_000) {
+    throw new HttpError(400, 'invalid_audio', 'Некорректный размер аудио капсулы');
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) {
+    throw new HttpError(400, 'invalid_audio', 'Аудио не является корректным base64');
+  }
+  let bin;
+  try {
+    bin = atob(clean);
+  } catch {
+    throw new HttpError(400, 'invalid_audio', 'Не удалось декодировать base64');
+  }
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  if (bytes.byteLength < 8000 || bytes.byteLength > 1_800_000) {
+    throw new HttpError(400, 'invalid_audio', 'Размер аудио вне допустимых пределов');
+  }
+  // MP4/M4A has 'ftyp' at bytes 4..8; raw AAC ADTS starts with 0xFFF sync word.
+  const isM4a =
+    bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70;
+  const isAdts = bytes[0] === 0xff && (bytes[1] & 0xf0) === 0xf0;
+  if (!isM4a && !isAdts) {
+    throw new HttpError(400, 'invalid_audio', 'Ожидался AAC/M4A-файл');
+  }
+  return bytes;
+}
+
+const CAPSULE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/;
+
+async function handlePipelineIngest(request, env) {
+  const body = await readJson(request, 14 * 1024 * 1024);
+  const list = Array.isArray(body.capsules) ? body.capsules : [];
+  if (!list.length || list.length > SEGMENT_LIMIT_INGEST) {
+    throw new HttpError(400, 'invalid_request', `Передайте от 1 до ${SEGMENT_LIMIT_INGEST} капсул в capsules`);
+  }
+  if (!env.CAPSULES) throw new HttpError(503, 'kv_unavailable', 'KV для капсул не настроен');
+
+  const now = nowSec();
+  const db = env.DB;
+  const prepared = [];
+  const stored = [];
+
+  for (const c of list) {
+    if (!c || typeof c !== 'object') throw new HttpError(400, 'invalid_capsule', 'Некорректная капсула');
+    const kind = c.kind === 'digest' ? 'digest' : c.kind === 'main' ? 'main' : null;
+    if (!kind) throw new HttpError(400, 'invalid_capsule', 'kind должен быть digest или main');
+    const title = cleanString(c.title, 240);
+    const text = cleanString(c.text, 5000);
+    if (!title || text.length < 10) throw new HttpError(400, 'invalid_capsule', 'Нужны title и text капсулы');
+    const duration = Number(c.duration);
+    if (!Number.isFinite(duration) || duration < 10 || duration > 120) {
+      throw new HttpError(400, 'invalid_capsule', 'duration капсулы должна быть от 10 до 120 секунд');
+    }
+    const bytes = decodeBase64Audio(c.audioBase64);
+    const id = CAPSULE_ID_RE.test(String(c.id || '')) ? String(c.id) : `cap_${kind}_${randomId()}`;
+    const rubric = cleanString(c.rubric, 60) || null;
+    const voice = cleanString(c.voice, 40) || null;
+    const link = safeHttpUrl(c.link);
+    const publishedAt = Number.isFinite(Number(c.publishedAt)) && Number(c.publishedAt) > 0 ? Math.floor(Number(c.publishedAt)) : now;
+
+    const sources = [];
+    const rawSources = Array.isArray(c.sources) ? c.sources.slice(0, 12) : [];
+    for (const s of rawSources) {
+      if (!s || typeof s !== 'object') continue;
+      const guid = cleanString(s.guid, 500);
+      if (!guid) continue;
+      sources.push({ guid, title: cleanString(s.title, 300), link: safeHttpUrl(s.link) });
+    }
+
+    prepared.push({ id, kind, title, text, rubric, voice, duration: Math.round(duration * 1000) / 1000, link, publishedAt, sources, bytes });
+  }
+
+  // Store audio bytes in KV first, then metadata in D1.
+  for (const p of prepared) {
+    await env.CAPSULES.put(`capsule:${p.id}`, p.bytes, {
+      metadata: { contentType: 'audio/mp4', kind: p.kind, duration: p.duration },
+    });
+  }
+
+  const stmts = [];
+  for (const p of prepared) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT INTO capsules
+             (id, kind, title, text, rubric, voice, duration, audio_key, link, sources, created_at, published_at, active)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+           ON CONFLICT(id) DO UPDATE SET
+             kind = excluded.kind, title = excluded.title, text = excluded.text,
+             rubric = excluded.rubric, voice = excluded.voice, duration = excluded.duration,
+             audio_key = excluded.audio_key, link = excluded.link, sources = excluded.sources,
+             published_at = excluded.published_at, active = 1`,
+        )
+        .bind(
+          p.id,
+          p.kind,
+          p.title,
+          p.text,
+          p.rubric,
+          p.voice,
+          p.duration,
+          `capsule:${p.id}`,
+          p.link,
+          JSON.stringify(p.sources),
+          now,
+          p.publishedAt,
+        ),
+    );
+    for (const s of p.sources) {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO seen (guid, first_seen, title, link, kind, capsule_id)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(guid) DO UPDATE SET
+               kind = excluded.kind, capsule_id = excluded.capsule_id,
+               title = COALESCE(excluded.title, seen.title), link = COALESCE(excluded.link, seen.link)`,
+          )
+          .bind(s.guid, now, s.title || null, s.link || null, p.kind, p.id),
+      );
+    }
+    stored.push({ id: p.id, kind: p.kind, duration: p.duration, bytes: p.bytes.byteLength, title: p.title });
+  }
+  for (let i = 0; i < stmts.length; i += 40) {
+    await db.batch(stmts.slice(i, i + 40));
+  }
+
+  await logEvent(
+    db,
+    {
+      source: 'pipeline',
+      level: 'info',
+      message: `Получены капсулы: ${stored.map((s) => `${s.kind} «${s.title.slice(0, 60)}»`).join('; ')}`,
+      data: { stored: stored.map((s) => ({ id: s.id, kind: s.kind, duration: s.duration, bytes: s.bytes })) },
+    },
+    now,
+  );
+
+  return json({ ok: true, stored });
+}
+
+async function handlePipelineRebuild(request, env) {
+  const body = await readJson(request, 16 * 1024);
+  const now = nowSec();
+  const horizonSec = Number.isFinite(Number(body.horizonHours))
+    ? Math.max(1, Math.min(36, Number(body.horizonHours))) * 3600
+    : 24 * 3600;
+  const rebuild = await rebuildSchedule(env.DB, env, { now, horizonSec, source: 'pipeline-rebuild' });
+  return json({ ok: true, rebuild });
+}
+
+async function handlePipelineMusic(request, env) {
+  const body = await readJson(request, 2 * 1024 * 1024);
+  const rawManifest = body.manifest && typeof body.manifest === 'object' ? body.manifest : body;
+  if (!rawManifest || !Array.isArray(rawManifest.tracks)) {
+    throw new HttpError(400, 'invalid_manifest', 'Ожидался manifest с массивом tracks');
+  }
+  if (rawManifest.tracks.length > 1000) {
+    throw new HttpError(400, 'invalid_manifest', 'Слишком много треков в manifest');
+  }
+  const normalized = await storeManifest(env.DB, rawManifest);
+  const now = nowSec();
+  const settings = await getSettings(env.DB);
+  await logEvent(
+    env.DB,
+    {
+      source: 'music',
+      level: 'info',
+      message: `Музыкальная библиотека обновлена: ${normalized.tracks.length} треков`,
+      data: manifestSummary(normalized),
+    },
+    now,
+  );
+  let rebuild = null;
+  if (settings.enabled === '1') {
+    try {
+      rebuild = await rebuildSchedule(env.DB, env, { now, source: 'pipeline-music' });
+    } catch (err) {
+      rebuild = { error: String(err?.message || err).slice(0, 240) };
+    }
+  }
+  return json({ ok: true, manifest: manifestSummary(normalized), rebuild });
+}
+
+async function handlePipelineReport(request, env) {
+  const body = await readJson(request, 256 * 1024);
+  const source = ['news', 'music', 'pipeline', 'rss'].includes(String(body.source)) ? String(body.source) : 'pipeline';
+  const level = ['info', 'warn', 'error'].includes(String(body.level)) ? String(body.level) : 'info';
+  const message = cleanString(body.message, 400);
+  if (!message) throw new HttpError(400, 'invalid_report', 'Нужно поле message');
+  const now = nowSec();
+  await logEvent(env.DB, { source, level, message, data: body.data ?? null }, now);
+  return json({ ok: true });
+}

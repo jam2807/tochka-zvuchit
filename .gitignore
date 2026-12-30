@@ -1,0 +1,32 @@
+# Local secrets (never commit)
+.env
+.env.*
+.dev.vars
+*.dev.vars
+Token*.txt
+*токен*
+*пароль*
+creds*.txt
+
+# Node / Wrangler
+node_modules/
+.wrangler/
+.wrangler-local/
+dist/
+coverage/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pipeline-cache/
+pipeline/.cache/
+.pytest_cache/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+*.log
+.idea/
+.vscode/

@@ -1,0 +1,5 @@
+# Полный набор для музыкального конвейера (python -m pipeline.music).
+# Новостному workflow хватает pipeline/requirements-news.txt.
+certifi>=2024.2.2
+gradio_client==2.7.2
+huggingface_hub>=0.23
