@@ -1221,9 +1221,9 @@
           labStatus.className = 'lab-status is-error';
           return;
         }
-        if (attempt >= 48) {
+        if (attempt >= 64) {
           setLabRunning(false);
-          labStatus.textContent = 'Проба не пришла за 2 минуты. Проверьте workflow «Voice preview» в GitHub Actions и попробуйте ещё раз.';
+          labStatus.textContent = 'Проба не пришла за 2,5 минуты. Проверьте workflow «Voice preview» в GitHub Actions и попробуйте ещё раз.';
           labStatus.className = 'lab-status is-error';
           return;
         }
@@ -1245,7 +1245,7 @@
           labStatus.className = 'lab-status is-error';
           return;
         }
-        if (attempt >= 48) {
+        if (attempt >= 64) {
           setLabRunning(false);
           labStatus.textContent = 'Нет связи с сервером: ' + ((err && err.message) || 'сеть недоступна');
           labStatus.className = 'lab-status is-error';
