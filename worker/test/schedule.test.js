@@ -28,7 +28,7 @@ import {
 
 // 2026-12-30 07:00:00 in Minsk (UTC+3) = 2026-12-30 04:00:00 UTC
 const MINSK_0700 = Date.UTC(2026, 11, 30, 4, 0, 0) / 1000;
-const ASSETS = 'https://tochka-zvuchit.pages.dev';
+const ASSETS = 'https://tochka-zvuchit.jam85.workers.dev';
 
 function makeManifest(count = 8, duration = 130) {
   const dayparts = ['morning', 'day', 'evening', 'attention', 'night'];
@@ -108,7 +108,7 @@ test('buildMusicGap covers a gap without holes and clips the tail', () => {
   for (const it of items) {
     assert.ok(Math.abs(it.startSec - cursor) < 0.01, `gap at ${cursor} vs ${it.startSec}`);
     assert.ok(it.duration > 0);
-    assert.ok(it.url.startsWith(ASSETS + '/media/music/'));
+    assert.ok(it.url.startsWith(ASSETS + '/api/audio/music/'));
     cursor = it.startSec + it.duration;
   }
   assert.ok(Math.abs(cursor - 600) < 0.01, `ends at ${cursor}`);

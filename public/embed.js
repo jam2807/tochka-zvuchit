@@ -1,7 +1,7 @@
 /*!
  * Точка Звучит — embeddable live radio widget
  * Usage: <div data-tochka-zvuchit data-layout="compact"></div>
- *        <script src="https://tochka-zvuchit.pages.dev/embed.js" async></script>
+ *        <script src="https://tochka-zvuchit.jam85.workers.dev/embed.js" async></script>
  */
 (function () {
   'use strict';
@@ -16,9 +16,9 @@
   }
   // Replaced by scripts/set_endpoints.mjs with the Cloudflare Worker origin.
   // Empty means: use the origin that serves embed.js (same-origin API).
-  var DEFAULT_API_BASE = '__TZ_API_BASE__';
+  var DEFAULT_API_BASE = 'https://tochka-zvuchit.jam85.workers.dev';
   if (DEFAULT_API_BASE.indexOf('__TZ_') === 0) DEFAULT_API_BASE = '';
-  var HOME_URL = 'https://tochka-zvuchit.pages.dev/';
+  var HOME_URL = 'https://tochka-zvuchit.jam85.workers.dev/';
 
   var WAVE_BARS = 28;
   var SILENT_WAV =

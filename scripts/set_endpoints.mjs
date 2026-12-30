@@ -6,7 +6,7 @@
 // обращаются к Worker напрямую: у Worker включён CORS для всех /api/*.
 //
 // Использование:
-//   node scripts/set_endpoints.mjs --worker https://tochka-zvuchit-api.<sub>.workers.dev
+//   node scripts/set_endpoints.mjs --worker https://tochka-zvuchit.jam85.workers.dev
 //   WORKER_URL=https://... node scripts/set_endpoints.mjs
 //
 // После запуска закоммитьте изменённые public/embed.js и public/admin/admin.js
@@ -24,7 +24,7 @@ function arg(name) {
 }
 
 function normalizeOrigin(raw, label) {
-  if (!raw) throw new Error(`Не задан ${label}. Пример: --worker https://tochka-zvuchit-api.example.workers.dev`);
+  if (!raw) throw new Error(`Не задан ${label}. Пример: --worker https://tochka-zvuchit.jam85.workers.dev`);
   let u;
   try {
     u = new URL(raw);
@@ -57,5 +57,5 @@ for (const target of targets) {
 if (process.argv.includes('--direct')) {
   console.log('Флаг --direct больше не нужен: прямое подключение к Worker теперь вариант по умолчанию.');
 }
-console.log('Готово. Дальше: закоммитьте public/embed.js и public/admin/admin.js и задеплойте Pages:');
-console.log('  npx wrangler pages deploy public --project-name tochka-zvuchit --branch main');
+console.log('Готово. Дальше: закоммитьте public/embed.js и public/admin/admin.js и задеплойте Worker со статикой:');
+console.log('  npx wrangler deploy --config worker/wrangler.jsonc');

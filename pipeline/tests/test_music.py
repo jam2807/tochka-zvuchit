@@ -1,10 +1,9 @@
 # -*- coding: utf-8 -*-
+import base64
 import json
 import sys
 import tempfile
-import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -86,95 +85,6 @@ class PayloadTests(unittest.TestCase):
                 music.load_manifest(p)
 
 
-class _AssetHandler(BaseHTTPRequestHandler):
-    manifest = b"{}"
-    file_bytes = b""
-    file_name = "track.m4a"
-
-    def log_message(self, *args):
-        return
-
-    def _send(self, status, body=b"", headers=None):
-        self.send_response(status)
-        for k, v in (headers or {}).items():
-            self.send_header(k, str(v))
-        self.end_headers()
-        if self.command != "HEAD" and body:
-            self.wfile.write(body)
-
-    def do_GET(self):  # noqa: N802
-        path = self.path.split("?", 1)[0]
-        if path == "/music/manifest.json":
-            self._send(200, self.manifest, {"Content-Type": "application/json", "Content-Length": len(self.manifest)})
-        elif path == f"/media/music/{self.file_name}":
-            self._send(200, self.file_bytes, {"Content-Type": "audio/mp4", "Content-Length": len(self.file_bytes)})
-        else:
-            self._send(404, b"not found")
-
-    def do_HEAD(self):  # noqa: N802
-        path = self.path.split("?", 1)[0]
-        if path == f"/media/music/{self.file_name}":
-            self._send(200, b"", {"Content-Length": len(self.file_bytes)})
-        else:
-            self._send(404, b"", {"Content-Length": 0})
-
-
-class LiveCheckTests(unittest.TestCase):
-    def _serve(self):
-        manifest = {
-            "version": 1,
-            "updatedAt": "2026-12-30T00:00:00Z",
-            "tracks": [{"id": "t1", "file": "t1.m4a", "duration": 150.0}],
-        }
-        _AssetHandler.manifest = json.dumps(manifest, ensure_ascii=False).encode("utf-8")
-        _AssetHandler.file_bytes = b"\x00\x00\x00\x18ftypM4A " + b"x" * 20000
-        _AssetHandler.file_name = "t1.m4a"
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), _AssetHandler)
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        return srv, manifest, f"http://127.0.0.1:{srv.server_address[1]}"
-
-    def test_manifest_is_live(self):
-        srv, manifest, base = self._serve()
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                mdir = Path(tmp)
-                (mdir / "t1.m4a").write_bytes(_AssetHandler.file_bytes)
-                ok, reason = music._manifest_is_live(base, manifest, mdir, "stamp1")
-                self.assertTrue(ok, reason)
-                # Локальный манифест новее, чем на Pages.
-                newer = dict(manifest, updatedAt="2026-12-31T00:00:00Z")
-                ok2, reason2 = music._manifest_is_live(base, newer, mdir, "stamp1")
-                self.assertFalse(ok2)
-                self.assertIn("updatedAt", reason2)
-                # Локального файла нет.
-                (mdir / "t1.m4a").unlink()
-                ok3, reason3 = music._manifest_is_live(base, manifest, mdir, "stamp1")
-                self.assertFalse(ok3)
-                self.assertIn("локально нет файла", reason3)
-        finally:
-            srv.shutdown()
-            srv.server_close()
-
-    def test_manifest_not_found(self):
-        srv, manifest, base = self._serve()
-        try:
-            # Подменяем имя файла, чтобы получить 404 на Pages.
-            broken = {
-                "version": 1,
-                "updatedAt": manifest["updatedAt"],
-                "tracks": [{"id": "t1", "file": "t1.m4a", "duration": 150.0}],
-            }
-            with tempfile.TemporaryDirectory() as tmp:
-                mdir = Path(tmp)
-                (mdir / "t1.m4a").write_bytes(_AssetHandler.file_bytes)
-                ok, reason = music._manifest_is_live(base + "/nope", broken, mdir, "s")
-                self.assertFalse(ok)
-        finally:
-            srv.shutdown()
-            srv.server_close()
-
-
 class CliTests(unittest.TestCase):
     def test_generate_dry_run_does_not_touch_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -198,8 +108,12 @@ class CliTests(unittest.TestCase):
             rc2 = music.main(["generate", "--dry-run", "--count", "0", "--manifest", str(mpath)])
             self.assertEqual(rc2, 2)
 
-    def test_publish_calls_worker(self):
+    def test_publish_uploads_missing_audio_then_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
+            mdir = Path(tmp) / "music"
+            mdir.mkdir()
+            data = b"\x00\x00\x00\x18ftypM4A " + b"x" * 60000
+            (mdir / "t1.m4a").write_bytes(data)
             mpath = Path(tmp) / "manifest.json"
             manifest = {
                 "version": 1,
@@ -207,10 +121,18 @@ class CliTests(unittest.TestCase):
                 "tracks": [{"id": "t1", "file": "t1.m4a", "duration": 150.0, "title": "Тест"}],
             }
             mpath.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
-            calls = {}
+            calls = {"uploads": [], "music": []}
+
+            def fake_check():
+                calls["check"] = True
+                return {"ok": True, "tracks": []}
+
+            def fake_upload(tid, fname, duration, b64):
+                calls["uploads"].append((tid, fname, duration, base64.b64decode(b64)))
+                return {"ok": True, "bytes": len(data)}
 
             def fake_music(payload):
-                calls["music"] = payload
+                calls["music"].append(payload)
                 return {
                     "ok": True,
                     "manifest": {"trackCount": 1, "totalMin": 2.5, "byDaypart": {"morning": 1}},
@@ -221,43 +143,78 @@ class CliTests(unittest.TestCase):
                 calls["report"] = (message, kwargs)
                 return True
 
-            with mock.patch.object(music.api, "music", side_effect=fake_music), \
+            with mock.patch.object(music.config, "MUSIC_DIR", mdir), \
+                 mock.patch.object(music.api, "music_check", side_effect=fake_check), \
+                 mock.patch.object(music.api, "music_upload", side_effect=fake_upload), \
+                 mock.patch.object(music.api, "music", side_effect=fake_music), \
                  mock.patch.object(music.api, "report", side_effect=fake_report):
-                rc = music.main(["publish", "--skip-live-check", "--manifest", str(mpath)])
+                rc = music.main(["publish", "--manifest", str(mpath)])
             self.assertEqual(rc, 0)
-            self.assertEqual(calls["music"], manifest)
+            self.assertTrue(calls.get("check"))
+            self.assertEqual(calls["uploads"], [("t1", "t1.m4a", 150.0, data)])
+            self.assertEqual(calls["music"], [manifest])
             self.assertIn("манифест опубликован", calls["report"][0].lower())
             self.assertEqual(calls["report"][1]["source"], "music")
+
+    def test_publish_skips_audio_already_in_kv(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mdir = Path(tmp) / "music"
+            mdir.mkdir()
+            data = b"\x00\x00\x00\x18ftypM4A " + b"y" * 60000
+            (mdir / "t1.m4a").write_bytes(data)
+            mpath = Path(tmp) / "manifest.json"
+            manifest = {
+                "version": 1,
+                "updatedAt": "2026-12-30T00:00:00Z",
+                "tracks": [{"id": "t1", "file": "t1.m4a", "duration": 150.0}],
+            }
+            mpath.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+            with mock.patch.object(music.config, "MUSIC_DIR", mdir), \
+                 mock.patch.object(music.api, "music_check", return_value={"ok": True, "tracks": [{"id": "t1", "size": len(data)}]}), \
+                 mock.patch.object(music.api, "music_upload", side_effect=AssertionError("upload must not be called")), \
+                 mock.patch.object(music.api, "music", return_value={"ok": True, "manifest": {"trackCount": 1}, "rebuild": {}}) as fake_music, \
+                 mock.patch.object(music.api, "report", return_value=True):
+                rc = music.main(["publish", "--manifest", str(mpath)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(fake_music.call_count, 1)
+
+    def test_publish_aborts_when_audio_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mdir = Path(tmp) / "music"
+            mdir.mkdir()
+            mpath = Path(tmp) / "manifest.json"
+            mpath.write_text(
+                json.dumps({"version": 1, "updatedAt": "2026-12-30T00:00:00Z", "tracks": [{"id": "t1", "file": "t1.m4a", "duration": 150}]}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(music.config, "MUSIC_DIR", mdir), \
+                 mock.patch.object(music.api, "music_check", return_value={"ok": True, "tracks": []}), \
+                 mock.patch.object(music.api, "music", side_effect=AssertionError("manifest must not be published")):
+                rc = music.main(["publish", "--manifest", str(mpath)])
+            self.assertEqual(rc, 1)
+
+    def test_publish_aborts_when_upload_response_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mdir = Path(tmp) / "music"
+            mdir.mkdir()
+            (mdir / "t1.m4a").write_bytes(b"\x00\x00\x00\x18ftypM4A " + b"z" * 60000)
+            mpath = Path(tmp) / "manifest.json"
+            mpath.write_text(
+                json.dumps({"version": 1, "updatedAt": "2026-12-30T00:00:00Z", "tracks": [{"id": "t1", "file": "t1.m4a", "duration": 150}]}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(music.config, "MUSIC_DIR", mdir), \
+                 mock.patch.object(music.api, "music_check", return_value={"ok": True, "tracks": []}), \
+                 mock.patch.object(music.api, "music_upload", return_value={"ok": True, "bytes": 1}), \
+                 mock.patch.object(music.api, "music", side_effect=AssertionError("manifest must not be published")):
+                rc = music.main(["publish", "--manifest", str(mpath)])
+            self.assertEqual(rc, 1)
 
     def test_publish_empty_manifest_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             mpath = Path(tmp) / "manifest.json"
             mpath.write_text('{"version":1,"updatedAt":null,"tracks":[]}', encoding="utf-8")
-            rc = music.main(["publish", "--skip-live-check", "--manifest", str(mpath)])
-            self.assertEqual(rc, 1)
-
-    def test_publish_aborts_when_not_live(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            mpath = Path(tmp) / "manifest.json"
-            mpath.write_text(
-                json.dumps({"version": 1, "updatedAt": "2026-12-30T00:00:00Z", "tracks": [{"id": "t1", "file": "t1.m4a", "duration": 150}]}),
-                encoding="utf-8",
-            )
-            with mock.patch.object(music, "_manifest_is_live", return_value=(False, "нет файла")):
-                rc = music.main(["publish", "--manifest", str(mpath)])
-            self.assertEqual(rc, 1)
-
-    def test_wait_times_out(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            mpath = Path(tmp) / "manifest.json"
-            mpath.write_text(
-                json.dumps({"version": 1, "updatedAt": "2026-12-30T00:00:00Z", "tracks": [{"id": "t1", "file": "t1.m4a", "duration": 150}]}),
-                encoding="utf-8",
-            )
-            with mock.patch.object(music, "_manifest_is_live", return_value=(False, "ещё нет")), \
-                 mock.patch.object(music.time, "sleep"), \
-                 mock.patch.object(music.time, "monotonic", side_effect=[0.0, 0.0, 11.0]):
-                rc = music.main(["wait", "--timeout", "10", "--interval", "2", "--manifest", str(mpath)])
+            rc = music.main(["publish", "--skip-upload", "--manifest", str(mpath)])
             self.assertEqual(rc, 1)
 
 

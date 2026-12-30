@@ -4,7 +4,7 @@
 
   var TOKEN_KEY = 'tz_admin_token';
   // Replaced by scripts/set_endpoints.mjs with the Cloudflare Worker origin.
-  var DEFAULT_API_BASE = '__TZ_API_BASE__';
+  var DEFAULT_API_BASE = 'https://tochka-zvuchit.jam85.workers.dev';
   if (DEFAULT_API_BASE.indexOf('__TZ_') === 0) DEFAULT_API_BASE = '';
   var API_BASE = String(window.TZ_API_BASE || DEFAULT_API_BASE || '').replace(/\/+$/, '');
   var MONTHS = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];

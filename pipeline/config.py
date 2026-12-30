@@ -1,7 +1,8 @@
 """Конфигурация конвейера «Точка Звучит».
 
 Все секреты читаются только из переменных окружения и никогда не печатаются.
-Публичные адреса по умолчанию указывают на tochka-zvuchit.pages.dev.
+Публичный адрес по умолчанию — https://tochka-zvuchit.jam85.workers.dev
+(сайт и API обслуживает один Cloudflare Worker; pages.dev заблокирован в Беларуси).
 """
 
 from __future__ import annotations
@@ -20,11 +21,11 @@ ACESTEP_TEMPLATE_PATH = REPO_ROOT / "pipeline" / "acestep_payload.json"
 STATION_NAME = "Точка Звучит"
 STATION_TAGLINE = "Портал, который звучит"
 
-DEFAULT_PAGES_URL = "https://tochka-zvuchit.pages.dev"
+DEFAULT_PUBLIC_URL = "https://tochka-zvuchit.jam85.workers.dev"
 RSS_URL = os.environ.get("TZ_RSS_URL", "https://tochka.by/articles/rss/")
 RSS_FALLBACK_URL = "https://tochka.by/articles/"
 USER_AGENT = (
-    "Mozilla/5.0 (compatible; TochkaZvuchitPipeline/1.0; +https://tochka-zvuchit.pages.dev)"
+    "Mozilla/5.0 (compatible; TochkaZvuchitPipeline/1.0; +https://tochka-zvuchit.jam85.workers.dev)"
 )
 
 MINSK_TZ = timezone(timedelta(hours=3))
@@ -49,20 +50,21 @@ def env(name: str, default: str = "") -> str:
 
 
 def api_base_url() -> str:
-    """Базовый URL API: TZ_API_BASE, затем WORKER_URL, затем Pages (запасной вариант).
-
-    Для конвейеров в GitHub Actions обязателен WORKER_URL: сайт на Pages
-    обращается к Worker напрямую, поэтому /api/* на Pages не проксируется.
-    """
+    """Базовый URL Worker: TZ_API_BASE, затем WORKER_URL, затем публичный адрес по умолчанию."""
     for name in ("TZ_API_BASE", "WORKER_URL"):
         value = env(name)
         if value:
             return value.rstrip("/")
-    return DEFAULT_PAGES_URL
+    return DEFAULT_PUBLIC_URL
 
 
-def assets_base_url() -> str:
-    return (env("TZ_ASSETS_BASE", DEFAULT_PAGES_URL) or DEFAULT_PAGES_URL).rstrip("/")
+def public_base_url() -> str:
+    """Публичный адрес сайта и API (Worker со статикой)."""
+    return (env("TZ_ASSETS_BASE") or DEFAULT_PUBLIC_URL).rstrip("/")
+
+
+# Обратная совместимость с прежним именем.
+assets_base_url = public_base_url
 
 
 def pipeline_token() -> str:

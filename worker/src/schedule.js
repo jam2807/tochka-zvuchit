@@ -18,7 +18,7 @@ import {
   capsuleAudioUrl,
   fallbackLoopUrl,
   launchJingleUrl,
-  musicFileUrl,
+  musicTrackAudioUrl,
 } from './manifest.js';
 
 const SPEECH_KINDS = new Set(['digest', 'main']);
@@ -130,7 +130,7 @@ export function buildMusicGap({
       kind: 'music',
       title: pick.title,
       subtitle: `${DAYPARTS[daypart]?.title || 'Музыка'} • AI-музыка`,
-      url: musicFileUrl(assetsBase, pick.file),
+      url: musicTrackAudioUrl(assetsBase, pick.id),
       startSec: cursor,
       duration: dur,
       fileDuration: pick.duration,

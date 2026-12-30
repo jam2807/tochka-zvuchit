@@ -6,7 +6,7 @@ import { buildNowResponse, rebuildSchedule, setSetting } from '../src/store.js';
 import { createEnv, withFetch, jsonResponse, insertCapsule, sampleM4a } from '../test-support/fakes.js';
 
 const BASE = 'https://api.test';
-const ASSETS = 'https://tochka-zvuchit.pages.dev';
+const ASSETS = 'https://tochka-zvuchit.jam85.workers.dev';
 
 const DAYPARTS = ['morning', 'day', 'evening', 'attention', 'night'];
 
@@ -509,6 +509,118 @@ test('admin lifecycle: start jingle, status, stop, emergency, rebuild, music syn
   });
 });
 
+test('music audio: pipeline upload/check, public KV streaming with Range, schedule URLs', async () => {
+  const env = createEnv();
+  const bytes = Buffer.from(sampleM4a(120000, 3));
+  const b64 = bytes.toString('base64');
+
+  assert.equal((await call(env, '/api/pipeline/music/check', { method: 'POST', body: {} })).res.status, 401);
+  assert.equal(
+    (await call(env, '/api/pipeline/music/upload', { method: 'POST', token: env.ADMIN_TOKEN, body: {} })).res.status,
+    401,
+  );
+
+  const empty = await call(env, '/api/pipeline/music/check', {
+    method: 'POST',
+    token: env.PIPELINE_TOKEN,
+    body: {},
+  });
+  assert.equal(empty.res.status, 200);
+  assert.deepEqual(empty.json.tracks, []);
+
+  const bad = await call(env, '/api/pipeline/music/upload', {
+    method: 'POST',
+    token: env.PIPELINE_TOKEN,
+    body: { id: 'bad_track', file: 'bad.m4a', duration: 120, audioBase64: Buffer.alloc(120000, 0).toString('base64') },
+  });
+  assert.equal(bad.res.status, 400);
+  assert.equal(bad.json.error, 'invalid_audio');
+
+  const badId = await call(env, '/api/pipeline/music/upload', {
+    method: 'POST',
+    token: env.PIPELINE_TOKEN,
+    body: { id: '../evil', audioBase64: b64 },
+  });
+  assert.equal(badId.res.status, 400);
+
+  const uploaded = await call(env, '/api/pipeline/music/upload', {
+    method: 'POST',
+    token: env.PIPELINE_TOKEN,
+    body: { id: 'ace_day_test', file: 'ace_day_test.m4a', duration: 150.5, audioBase64: b64 },
+  });
+  assert.equal(uploaded.res.status, 200);
+  assert.equal(uploaded.json.ok, true);
+  assert.equal(uploaded.json.id, 'ace_day_test');
+  assert.equal(uploaded.json.bytes, bytes.length);
+
+  const list = await call(env, '/api/pipeline/music/check', {
+    method: 'POST',
+    token: env.PIPELINE_TOKEN,
+    body: {},
+  });
+  assert.equal(list.res.status, 200);
+  assert.equal(list.json.tracks.length, 1);
+  assert.equal(list.json.tracks[0].id, 'ace_day_test');
+  assert.equal(list.json.tracks[0].size, bytes.length);
+  assert.equal(list.json.tracks[0].duration, 150.5);
+
+  // Public streaming: full GET, HEAD, Range and CORS.
+  const full = await raw(env, '/api/audio/music/ace_day_test.m4a');
+  assert.equal(full.status, 200);
+  assert.equal(full.headers.get('Content-Type'), 'audio/mp4');
+  assert.equal(full.headers.get('Access-Control-Allow-Origin'), '*');
+  assert.equal(full.headers.get('Accept-Ranges'), 'bytes');
+  assert.equal(Number(full.headers.get('Content-Length')), bytes.length);
+  assert.deepEqual(Buffer.from(await full.arrayBuffer()), bytes);
+
+  const head = await raw(env, '/api/audio/music/ace_day_test.m4a', { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.equal(Number(head.headers.get('Content-Length')), bytes.length);
+  assert.equal((await head.arrayBuffer()).byteLength, 0);
+
+  const part = await raw(env, '/api/audio/music/ace_day_test.m4a', { headers: { Range: 'bytes=10-109' } });
+  assert.equal(part.status, 206);
+  assert.equal(part.headers.get('Content-Range'), `bytes 10-109/${bytes.length}`);
+  assert.equal(Number(part.headers.get('Content-Length')), 100);
+  assert.deepEqual(Buffer.from(await part.arrayBuffer()), bytes.subarray(10, 110));
+
+  assert.equal((await raw(env, '/api/audio/music/missing.m4a')).status, 404);
+  assert.equal((await call(env, '/api/audio/music/ace_day_test.m4a', { method: 'POST' })).res.status, 405);
+
+  // Once the manifest is published, the schedule points at the KV audio endpoint.
+  const manifest = {
+    version: 1,
+    updatedAt: '2026-12-30T05:00:00Z',
+    tracks: [
+      {
+        id: 'ace_day_test',
+        title: 'Тестовый трек',
+        file: 'ace_day_test.m4a',
+        duration: 150.5,
+        daypart: 'day',
+        bpm: 110,
+      },
+    ],
+  };
+  await setSetting(env.DB, 'enabled', '1', Math.floor(Date.now() / 1000) - 5);
+  const sync = await call(env, '/api/pipeline/music', {
+    method: 'POST',
+    token: env.PIPELINE_TOKEN,
+    body: { manifest },
+  });
+  assert.equal(sync.res.status, 200);
+  assert.equal(sync.json.manifest.trackCount, 1);
+  assert.ok(sync.json.rebuild.built > 0);
+  const now = await call(env, '/api/now');
+  assert.equal(now.res.status, 200);
+  assert.equal(now.json.live, true);
+  const musicItems = now.json.block.items.filter((it) => it.kind === 'music');
+  assert.ok(musicItems.length >= 1);
+  for (const it of musicItems) {
+    assert.ok(it.url.startsWith(`${ASSETS}/api/audio/music/ace_day_test.m4a`), it.url);
+  }
+});
+
 test('fixed-clock schedule: started segments stay immutable, fresh news enters upcoming windows, 72h expiry', async () => {
   const env = createEnv({ GITHUB_TOKEN: 'test' });
   // 2026-12-30 07:00:00 in Minsk (UTC+3) = 04:00:00 UTC.
@@ -575,7 +687,7 @@ test('fixed-clock schedule: started segments stay immutable, fresh news enters u
       const music = p.items.filter((it) => it.kind === 'music');
       assert.ok(music.length >= 1);
       for (const m of music) {
-        assert.ok(m.url.startsWith(`${ASSETS}/media/music/`));
+        assert.ok(m.url.startsWith(`${ASSETS}/api/audio/music/`));
         assert.equal(m.isAi, true);
       }
     }
@@ -602,7 +714,7 @@ test('fixed-clock schedule: started segments stay immutable, fresh news enters u
     assert.equal(nowResp.block.daypartTitle, 'Утро на Точке Звучит');
     assert.equal(nowResp.block.items[0].capsuleId, 'dig-1');
     const firstMusic = nowResp.block.items.find((it) => it.kind === 'music');
-    assert.ok(firstMusic.url.startsWith(`${ASSETS}/media/music/`));
+    assert.ok(firstMusic.url.startsWith(`${ASSETS}/api/audio/music/`));
 
     // Manifest fetched from Pages is cached in D1.
     const cached = env.DB.prepare("SELECT value FROM settings WHERE key = 'music_manifest'").first();

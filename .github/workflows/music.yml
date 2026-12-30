@@ -41,7 +41,7 @@ concurrency:
 
 jobs:
   music:
-    name: ACE-Step → ffmpeg → Pages → Worker
+    name: ACE-Step → ffmpeg → KV Worker → эфир
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -49,7 +49,6 @@ jobs:
       PIPELINE_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
       HF_TOKEN: ${{ secrets.HF_TOKEN }}
       WORKER_URL: ${{ vars.WORKER_URL }}
-      TZ_ASSETS_BASE: ${{ vars.ASSETS_BASE || 'https://tochka-zvuchit.pages.dev' }}
       TZ_ACESTEP_SPACES: ${{ vars.TZ_ACESTEP_SPACES || 'Kansasfan/Ace-Step-v1.5,Blursed/Ace-Step-v1.5' }}
       INPUT_COUNT: ${{ inputs.count }}
       INPUT_DAYPARTS: ${{ inputs.dayparts }}
@@ -82,11 +81,6 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: pipeline/requirements.txt
-
-      - name: Setup Node (для wrangler pages deploy)
-        uses: actions/setup-node@v4
-        with:
-          node-version: "24"
 
       - name: Ensure ffmpeg
         shell: bash
@@ -154,37 +148,8 @@ jobs:
           git push origin HEAD:main
           echo "changed=true" >> "$GITHUB_OUTPUT"
 
-      - name: Detect Cloudflare deploy secrets
-        id: cf
-        shell: bash
-        env:
-          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          if [ -n "$CF_API_TOKEN" ] && [ -n "$CF_ACCOUNT_ID" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Deploy Pages (Direct Upload)
-        # Нужен только если Pages не подключён к GitHub (Direct Upload).
-        # Для Git-интеграции не задавайте CLOUDFLARE_* в Actions или поставьте vars.CF_DIRECT_DEPLOY=0.
-        if: steps.cf.outputs.enabled == 'true' && vars.CF_DIRECT_DEPLOY != '0'
-        shell: bash
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          npx --yes wrangler@4 pages deploy public \
-            --project-name=tochka-zvuchit \
-            --branch=main \
-            --commit-dirty=true
-
-      - name: Wait for Pages to serve new files
-        shell: bash
-        run: python -X utf8 -m pipeline.music wait --timeout 900 --interval 10
-
-      - name: Publish manifest to Worker
+      - name: Upload new audio to Worker KV and publish manifest
+        # Аудио хранится в KV Worker и раздаётся через /api/audio/music/:id.m4a.
+        # Отдельный деплой Cloudflare не нужен: достаточно PIPELINE_TOKEN и WORKER_URL.
         shell: bash
         run: python -X utf8 -m pipeline.music publish

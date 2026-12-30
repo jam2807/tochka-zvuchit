@@ -131,7 +131,7 @@ export function createEnv(overrides = {}) {
     PIPELINE_TOKEN: 'test-pipeline-token-7c1b',
     GITHUB_REPO: 'jam2807/tochka-zvuchit',
     GITHUB_REF: 'main',
-    ASSETS_BASE: 'https://tochka-zvuchit.pages.dev',
+    ASSETS_BASE: 'https://tochka-zvuchit.jam85.workers.dev',
     ...overrides,
   };
 }

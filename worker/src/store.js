@@ -22,7 +22,7 @@ import {
   planSchedule,
 } from './schedule.js';
 
-export const DEFAULT_ASSETS_BASE = 'https://tochka-zvuchit.pages.dev';
+export const DEFAULT_ASSETS_BASE = 'https://tochka-zvuchit.jam85.workers.dev';
 export const CAPSULE_TTL_SEC = 72 * 3600;
 export const STATION = {
   name: 'Точка Звучит',
@@ -83,7 +83,7 @@ export async function logEvent(db, { source = 'system', level = 'info', message 
   await db.prepare('DELETE FROM events WHERE ts < ?').bind(now - 7 * 86400).run();
 }
 
-/** Normalized music manifest: D1 copy first, then static Pages manifest. */
+/** Normalized music manifest: D1 copy first, then the bundled static manifest asset. */
 export async function getManifest(db, env, settings = null) {
   const s = settings || (await getSettings(db));
   let manifest = emptyManifest();
@@ -98,10 +98,17 @@ export async function getManifest(db, env, settings = null) {
     const base = assetsBase(env);
     if (base) {
       try {
-        const res = await fetch(`${base}/music/manifest.json`, {
-          headers: { Accept: 'application/json' },
-          cf: { cacheTtl: 300, cacheEverything: true },
-        });
+        // In production the static manifest is read through the ASSETS binding
+        // (no network round-trip). Tests and local mocks fall back to fetch().
+        const res =
+          env.ASSETS && typeof env.ASSETS.fetch === 'function'
+            ? await env.ASSETS.fetch(
+                new Request(`${base}/music/manifest.json`, { headers: { Accept: 'application/json' } }),
+              )
+            : await fetch(`${base}/music/manifest.json`, {
+                headers: { Accept: 'application/json' },
+                cf: { cacheTtl: 300, cacheEverything: true },
+              });
         if (res.ok) {
           const fetched = normalizeManifest(await res.json());
           if (fetched.tracks.length) {

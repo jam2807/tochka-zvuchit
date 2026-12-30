@@ -4,23 +4,22 @@
   python -m pipeline.music generate [--count N] [--dayparts all|morning,day,...]
                                     [--auto-bootstrap] [--duration 150] [--salt S]
                                     [--skip-generate] [--dry-run]
-  python -m pipeline.music wait [--timeout 900] [--interval 10]
   python -m pipeline.music publish
 
 generate генерирует треки (FLAC -> AAC 96k stereo), проверяет QA и обновляет
-public/music/manifest.json. Публикация манифеста в Worker выполняется только
-после коммита и проверки, что новые файлы уже доступны на Pages (wait).
+public/music/manifest.json. publish загружает недостающие аудиофайлы в KV Worker
+и только после этого публикует манифест (Worker пересобирает расписание).
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 import json
 import os
 import shutil
 import sys
-import time
 import traceback
 from datetime import datetime, timezone
 from pathlib import Path
@@ -275,7 +274,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
         return 0
 
     # Идемпотентность: уже опубликованный трек с тем же id не перегенерируем и
-    # не перезаписываем (файлы на Pages кэшируются как immutable).
+    # не перезаписываем (аудио в KV и CDN кэшируется как immutable).
     existing_by_id = {str(t.get("id")): t for t in existing_tracks}
     skipped: list[dict] = []
     pending_specs: list[dict] = []
@@ -438,94 +437,45 @@ def cmd_generate(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
-# wait (проверка, что Pages уже отдаёт новые файлы и манифест)
+# publish (загрузка аудио в KV и POST манифеста в Worker)
 # ---------------------------------------------------------------------------
 
 
-def _manifest_is_live(assets_base: str, manifest: dict, local_music_dir: Path, stamp: str) -> tuple[bool, str]:
-    url = f"{assets_base}/music/manifest.json?tz={stamp}"
-    try:
-        raw = api.http_get_bytes(url, timeout=20.0, attempts=1, headers={"Accept": "application/json"})
-        remote = json.loads(raw.decode("utf-8"))
-    except Exception as exc:
-        return False, f"манифест ещё не обновлён: {type(exc).__name__}: {str(exc)[:120]}"
-    if not isinstance(remote, dict) or not isinstance(remote.get("tracks"), list):
-        return False, "удалённый манифест некорректен"
-    if remote.get("updatedAt") != manifest.get("updatedAt"):
-        return False, f"updatedAt на Pages: {remote.get('updatedAt')!r}, ожидается {manifest.get('updatedAt')!r}"
-    remote_by_id = {str(t.get("id")): t for t in remote["tracks"] if isinstance(t, dict)}
-    for local in manifest.get("tracks", []):
-        if not isinstance(local, dict):
+def _upload_missing_audio(manifest: dict, music_dir: Path) -> tuple[list[str], list[str], list[str]]:
+    """Загружает в KV Worker аудио треков, которых там ещё нет (или размер отличается)."""
+    tracks = [t for t in manifest.get("tracks", []) if isinstance(t, dict)]
+    info = api.music_check()
+    remote: dict[str, dict] = {}
+    for item in info.get("tracks") or []:
+        if isinstance(item, dict) and item.get("id"):
+            remote[str(item["id"])] = item
+    uploaded: list[str] = []
+    present: list[str] = []
+    errors: list[str] = []
+    for t in tracks:
+        tid = str(t.get("id") or "").strip()
+        if not tid:
             continue
-        rid = str(local.get("id"))
-        rtrack = remote_by_id.get(rid)
-        if not rtrack or rtrack.get("file") != local.get("file"):
-            return False, f"в манифесте на Pages нет трека {rid}"
-        if abs(float(rtrack.get("duration", 0)) - float(local.get("duration", 0))) > 0.01:
-            return False, f"длительность {rid} на Pages отличается"
-        fpath = local_music_dir / str(local.get("file"))
-        if not fpath.is_file():
-            return False, f"локально нет файла {fpath.name}"
-        file_url = f"{assets_base}/media/music/{local.get('file')}?tz={stamp}"
-        try:
-            _, _, headers = api.http_request(file_url, method="HEAD", timeout=20.0, attempts=1, retry_statuses=())
-        except api.ApiError as exc:
-            if exc.status in (405, 501):
-                # На всякий случай: если HEAD запрещён, проверяем полным GET.
-                try:
-                    body = api.http_get_bytes(file_url, timeout=30.0, attempts=1)
-                    if len(body) != fpath.stat().st_size:
-                        return False, f"размер {fpath.name} на Pages не совпадает"
-                    continue
-                except Exception as exc2:
-                    return False, f"файл {fpath.name} ещё не доступен: {str(exc2)[:120]}"
-            return False, f"файл {fpath.name} ещё не доступен: {str(exc)[:140]}"
-        except Exception as exc:
-            return False, f"файл {fpath.name}: {type(exc).__name__}: {str(exc)[:120]}"
-        clen = headers.get("content-length")
-        if clen is not None:
-            try:
-                if int(clen) != fpath.stat().st_size:
-                    return False, f"размер {fpath.name} на Pages {clen} != {fpath.stat().st_size}"
-            except ValueError:
-                pass
-    return True, "ok"
-
-
-def cmd_wait(args: argparse.Namespace) -> int:
-    manifest_path = Path(args.manifest) if args.manifest else config.MANIFEST_PATH
-    manifest = load_manifest(manifest_path)
-    if not manifest.get("tracks"):
-        _log_err("В манифесте нет треков — ждать нечего.")
-        return 1
-    if not manifest.get("updatedAt"):
-        _log_err("В манифесте нет updatedAt — опубликуйте манифест после генерации.")
-        return 1
-    base = config.assets_base_url()
-    timeout = max(10, int(args.timeout))
-    interval = max(2, int(args.interval))
-    deadline = time.monotonic() + timeout
-    _log(f"Жду публикации на {base}: {len(manifest['tracks'])} трек(ов), таймаут {timeout} с")
-    attempt = 0
-    last_reason = ""
-    while True:
-        attempt += 1
-        ok, reason = _manifest_is_live(base, manifest, config.MUSIC_DIR, f"{int(time.time())}-{attempt}")
-        if ok:
-            _log(f"Pages отдаёт новый манифест и все файлы (попытка {attempt}).")
-            return 0
-        last_reason = reason
-        if time.monotonic() >= deadline:
-            _log_err(f"Не дождались публикации за {timeout} с: {reason}")
-            return 1
-        if attempt == 1 or attempt % 6 == 0:
-            _log(f"  ожидание… {reason}")
-        time.sleep(interval)
-
-
-# ---------------------------------------------------------------------------
-# publish (POST манифеста в Worker)
-# ---------------------------------------------------------------------------
+        fname = str(t.get("file") or "").strip()
+        if not fname:
+            errors.append(f"{tid}: не указано имя файла")
+            continue
+        path = music_dir / fname
+        local_size = path.stat().st_size if path.is_file() else None
+        r = remote.get(tid)
+        if r is not None and (local_size is None or r.get("size") == local_size):
+            present.append(tid)
+            continue
+        if local_size is None:
+            errors.append(f"{tid}: локальный файл {fname} отсутствует и в Worker его нет")
+            continue
+        data = path.read_bytes()
+        resp = api.music_upload(tid, fname, t.get("duration"), base64.b64encode(data).decode("ascii"))
+        if not resp.get("ok") or int(resp.get("bytes") or 0) != len(data):
+            errors.append(f"{tid}: Worker вернул неожиданный ответ на загрузку аудио")
+            continue
+        uploaded.append(tid)
+    return uploaded, present, errors
 
 
 def cmd_publish(args: argparse.Namespace) -> int:
@@ -535,10 +485,18 @@ def cmd_publish(args: argparse.Namespace) -> int:
     if not tracks:
         _log_err("Манифест пуст — публиковать нечего.")
         return 1
-    if not args.skip_live_check:
-        ok, reason = _manifest_is_live(config.assets_base_url(), manifest, config.MUSIC_DIR, f"{int(time.time())}")
-        if not ok:
-            _log_err(f"Публикация отменена: файлы/манифест ещё не на Pages ({reason})")
+    if not args.skip_upload:
+        _log(f"Проверяю аудио в Worker: треков в манифесте {len(tracks)}")
+        uploaded, present, errors = _upload_missing_audio(manifest, config.MUSIC_DIR)
+        if uploaded:
+            shown = ", ".join(uploaded[:12]) + ("…" if len(uploaded) > 12 else "")
+            _log(f"Загружено аудио в KV: {len(uploaded)} ({shown})")
+        if present:
+            _log(f"Уже в KV: {len(present)}")
+        if errors:
+            for err in errors:
+                _log_err(f"  {err}")
+            _log_err("Публикация отменена: не все аудиофайлы доступны в Worker")
             return 1
     _log(f"Публикую манифест в Worker: {len(tracks)} трек(ов), updatedAt={manifest.get('updatedAt')}")
     resp = api.music(manifest)
@@ -589,14 +547,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_manifest_arg(gen)
     gen.set_defaults(func=cmd_generate)
 
-    wait = sub.add_parser("wait", help="дождаться, пока Pages начнёт отдавать новый манифест и файлы")
-    wait.add_argument("--timeout", type=int, default=900, help="таймаут ожидания в секундах")
-    wait.add_argument("--interval", type=int, default=10, help="интервал опроса в секундах")
-    _add_manifest_arg(wait)
-    wait.set_defaults(func=cmd_wait)
-
-    pub = sub.add_parser("publish", help="отправить манифест в Worker")
-    pub.add_argument("--skip-live-check", action="store_true", help="не проверять доступность файлов на Pages (только для отладки)")
+    pub = sub.add_parser("publish", help="загрузить аудио в KV и отправить манифест в Worker")
+    pub.add_argument("--skip-upload", action="store_true", help="не загружать аудио в KV (только для отладки)")
     _add_manifest_arg(pub)
     pub.set_defaults(func=cmd_publish)
     return parser

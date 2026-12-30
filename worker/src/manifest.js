@@ -1,5 +1,6 @@
 // Music manifest and static fallback constants.
-// The fallback audio files live in public/media/fallback/ and are deployed with Pages.
+// The fallback audio files live in public/media/fallback/ and are served as Worker static assets.
+// Music tracks themselves are stored in KV and streamed through /api/audio/music/:id.m4a.
 
 import { isValidDaypart } from './time.js';
 
@@ -27,8 +28,8 @@ export function launchJingleUrl(assetsBase) {
   return assetUrl(assetsBase, `/media/fallback/${FALLBACK_JINGLE_FILE}`);
 }
 
-export function musicFileUrl(assetsBase, file) {
-  return assetUrl(assetsBase, `/media/music/${file}`);
+export function musicTrackAudioUrl(assetsBase, id) {
+  return assetUrl(assetsBase, `/api/audio/music/${encodeURIComponent(id)}.m4a`);
 }
 
 export function capsuleAudioUrl(id) {

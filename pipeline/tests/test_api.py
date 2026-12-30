@@ -182,14 +182,24 @@ class PipelineCallTests(unittest.TestCase):
         with mock.patch.object(api, "pipeline_call", side_effect=fake_call):
             api.ingest([{"id": "x"}])
             api.music({"tracks": []})
+            api.music_check()
+            api.music_upload("t1", "t1.m4a", 150.0, "QUJD")
             api.rebuild(12)
         self.assertEqual(calls[0][0], "/api/pipeline/ingest")
         self.assertEqual(calls[0][1], {"capsules": [{"id": "x"}]})
         self.assertEqual(calls[0][2]["timeout"], 150.0)
         self.assertEqual(calls[1][0], "/api/pipeline/music")
         self.assertEqual(calls[1][1], {"manifest": {"tracks": []}})
-        self.assertEqual(calls[2][0], "/api/pipeline/rebuild")
-        self.assertEqual(calls[2][1], {"horizonHours": 12})
+        self.assertEqual(calls[2][0], "/api/pipeline/music/check")
+        self.assertEqual(calls[2][1], {})
+        self.assertEqual(calls[3][0], "/api/pipeline/music/upload")
+        self.assertEqual(
+            calls[3][1],
+            {"id": "t1", "file": "t1.m4a", "duration": 150.0, "audioBase64": "QUJD"},
+        )
+        self.assertEqual(calls[3][2]["timeout"], 180.0)
+        self.assertEqual(calls[4][0], "/api/pipeline/rebuild")
+        self.assertEqual(calls[4][1], {"horizonHours": 12})
 
 
 class ReportTests(unittest.TestCase):
@@ -244,9 +254,10 @@ class ConfigTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("TZ_API_BASE", None)
             os.environ.pop("WORKER_URL", None)
-            self.assertEqual(config.api_base_url(), config.DEFAULT_PAGES_URL)
+            self.assertEqual(config.api_base_url(), config.DEFAULT_PUBLIC_URL)
             os.environ.pop("TZ_ASSETS_BASE", None)
-            self.assertEqual(config.assets_base_url(), config.DEFAULT_PAGES_URL)
+            self.assertEqual(config.assets_base_url(), config.DEFAULT_PUBLIC_URL)
+            self.assertEqual(config.public_base_url(), config.DEFAULT_PUBLIC_URL)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,8 @@
-// Точка Звучит — Cloudflare Worker API
-// Public: /api/health, /api/now, /api/audio/capsule/:id.m4a
+// Точка Звучит — Cloudflare Worker API + статика сайта
+// Public: /api/health, /api/now, /api/audio/capsule/:id.m4a, /api/audio/music/:id.m4a
 // Admin (ADMIN_TOKEN): /api/admin/status|start|stop|rebuild|emergency
-// Pipeline (PIPELINE_TOKEN): /api/pipeline/check|ingest|rebuild|music|report
+// Pipeline (PIPELINE_TOKEN): /api/pipeline/check|ingest|rebuild|music|music/check|music/upload|report
+// Static site files (public/) are served by the Worker ASSETS binding.
 
 import { isAdmin, isPipeline, randomId } from './auth.js';
 import { dispatchWorkflow } from './github.js';
@@ -75,9 +76,9 @@ async function handleRequest(request, env) {
     }
   }
 
-  if (path.startsWith('/api/audio/capsule/')) {
+  if (path.startsWith('/api/audio/capsule/') || path.startsWith('/api/audio/music/')) {
     if (method !== 'GET' && method !== 'HEAD') return methodNotAllowed('GET, HEAD, OPTIONS');
-    return handleCapsuleAudio(request, env, path);
+    return handleKvAudio(request, env, path);
   }
 
   // ---------- Pipeline API ----------
@@ -102,6 +103,16 @@ async function handleRequest(request, env) {
     if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
     await requirePipeline(request, env);
     return handlePipelineMusic(request, env);
+  }
+  if (path === '/api/pipeline/music/check') {
+    if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
+    await requirePipeline(request, env);
+    return handlePipelineMusicCheck(request, env);
+  }
+  if (path === '/api/pipeline/music/upload') {
+    if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
+    await requirePipeline(request, env);
+    return handlePipelineMusicUpload(request, env);
   }
   if (path === '/api/pipeline/report') {
     if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
@@ -178,19 +189,21 @@ function parseRange(header, size) {
   return { start, end };
 }
 
-async function handleCapsuleAudio(request, env, path) {
-  const m = /^\/api\/audio\/capsule\/([A-Za-z0-9_-]{1,80})\.m4a$/.exec(path);
-  if (!m) return errorJson(404, 'not_found', 'Капсула не найдена');
+async function handleKvAudio(request, env, path) {
+  const capsule = /^\/api\/audio\/capsule\/([A-Za-z0-9_-]{1,80})\.m4a$/.exec(path);
+  const music = capsule ? null : /^\/api\/audio\/music\/([A-Za-z0-9][A-Za-z0-9_-]{0,80})\.m4a$/.exec(path);
+  const id = capsule ? capsule[1] : music ? music[1] : null;
+  if (!id) return errorJson(404, 'not_found', 'Аудио не найдено');
   if (!env.CAPSULES) return errorJson(503, 'kv_unavailable', 'Хранилище аудио не настроено');
-  const id = m[1];
+  const key = capsule ? `capsule:${id}` : `music:${id}`;
   let buf;
   try {
-    buf = await env.CAPSULES.get(`capsule:${id}`, 'arrayBuffer');
+    buf = await env.CAPSULES.get(key, 'arrayBuffer');
   } catch (err) {
     console.error('kv get failed', err && err.message ? err.message : err);
     return errorJson(503, 'kv_unavailable', 'Хранилище аудио временно недоступно');
   }
-  if (!buf) return errorJson(404, 'not_found', 'Капсула не найдена');
+  if (!buf) return errorJson(404, 'not_found', 'Аудио не найдено');
 
   const bytes = new Uint8Array(buf);
   const size = bytes.byteLength;
@@ -630,11 +643,12 @@ function safeHttpUrl(value) {
   return null;
 }
 
-function decodeBase64Audio(input) {
-  if (typeof input !== 'string') throw new HttpError(400, 'invalid_audio', 'Не передано аудио капсулы');
+function decodeAudioBase64(input, { minBytes = 8000, maxBytes = 1_800_000, label = 'капсулы' } = {}) {
+  if (typeof input !== 'string') throw new HttpError(400, 'invalid_audio', `Не передано аудио ${label}`);
   const clean = input.replace(/^data:audio\/[a-z0-9.+-]+;base64,/i, '').replace(/\s+/g, '');
-  if (clean.length < 200 || clean.length > 2_400_000) {
-    throw new HttpError(400, 'invalid_audio', 'Некорректный размер аудио капсулы');
+  const maxBase64 = Math.ceil(maxBytes / 3) * 4 + 1024;
+  if (clean.length < 200 || clean.length > maxBase64) {
+    throw new HttpError(400, 'invalid_audio', `Некорректный размер аудио ${label}`);
   }
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) {
     throw new HttpError(400, 'invalid_audio', 'Аудио не является корректным base64');
@@ -647,7 +661,7 @@ function decodeBase64Audio(input) {
   }
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  if (bytes.byteLength < 8000 || bytes.byteLength > 1_800_000) {
+  if (bytes.byteLength < minBytes || bytes.byteLength > maxBytes) {
     throw new HttpError(400, 'invalid_audio', 'Размер аудио вне допустимых пределов');
   }
   // MP4/M4A has 'ftyp' at bytes 4..8; raw AAC ADTS starts with 0xFFF sync word.
@@ -658,6 +672,14 @@ function decodeBase64Audio(input) {
     throw new HttpError(400, 'invalid_audio', 'Ожидался AAC/M4A-файл');
   }
   return bytes;
+}
+
+function decodeBase64Audio(input) {
+  return decodeAudioBase64(input);
+}
+
+function decodeMusicBase64(input) {
+  return decodeAudioBase64(input, { minBytes: 50_000, maxBytes: 8_000_000, label: 'трека' });
 }
 
 const CAPSULE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/;
@@ -815,6 +837,57 @@ async function handlePipelineMusic(request, env) {
     }
   }
   return json({ ok: true, manifest: manifestSummary(normalized), rebuild });
+}
+
+const MUSIC_KV_PREFIX = 'music:';
+
+async function handlePipelineMusicCheck(request, env) {
+  if (!env.CAPSULES) throw new HttpError(503, 'kv_unavailable', 'Хранилище аудио не настроено');
+  const tracks = [];
+  let cursor;
+  do {
+    const res = await env.CAPSULES.list({ prefix: MUSIC_KV_PREFIX, cursor, limit: 1000 });
+    for (const k of res.keys || []) {
+      const name = String(k.name || '');
+      if (!name.startsWith(MUSIC_KV_PREFIX)) continue;
+      const meta = k.metadata || {};
+      const size = Number(meta.size);
+      const duration = Number(meta.duration);
+      tracks.push({
+        id: name.slice(MUSIC_KV_PREFIX.length),
+        size: Number.isFinite(size) && size > 0 ? size : null,
+        duration: Number.isFinite(duration) && duration > 0 ? duration : null,
+      });
+    }
+    cursor = res.list_complete ? null : res.cursor;
+  } while (cursor);
+  return json({ ok: true, tracks });
+}
+
+async function handlePipelineMusicUpload(request, env) {
+  if (!env.CAPSULES) throw new HttpError(503, 'kv_unavailable', 'Хранилище аудио не настроено');
+  const body = await readJson(request, 16 * 1024 * 1024);
+  const id = cleanString(body.id, 90);
+  if (!CAPSULE_ID_RE.test(id)) throw new HttpError(400, 'invalid_request', 'Некорректный id трека');
+  const file = cleanString(body.file, 140) || `${id}.m4a`;
+  const bytes = decodeMusicBase64(body.audioBase64);
+  const durationRaw = Number(body.duration);
+  const duration = Number.isFinite(durationRaw) && durationRaw > 0 ? Math.round(durationRaw * 1000) / 1000 : null;
+  await env.CAPSULES.put(`${MUSIC_KV_PREFIX}${id}`, bytes, {
+    metadata: { contentType: 'audio/mp4', size: bytes.byteLength, duration },
+  });
+  const now = nowSec();
+  await logEvent(
+    env.DB,
+    {
+      source: 'music',
+      level: 'info',
+      message: `Аудио трека загружено в KV: ${id} (${bytes.byteLength} байт)`,
+      data: { id, file, bytes: bytes.byteLength, duration },
+    },
+    now,
+  );
+  return json({ ok: true, id, file, bytes: bytes.byteLength, duration });
 }
 
 async function handlePipelineReport(request, env) {

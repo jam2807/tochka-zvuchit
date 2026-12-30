@@ -190,8 +190,24 @@ def ingest(capsules: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def music(manifest: dict[str, Any]) -> dict[str, Any]:
-    """Публикует музыкальный манифест в Worker (после проверки доступности файлов)."""
+    """Публикует музыкальный манифест в Worker (после загрузки аудио в KV)."""
     return pipeline_call("/api/pipeline/music", {"manifest": manifest}, timeout=90.0)
+
+
+def music_check() -> dict[str, Any]:
+    """Возвращает список треков, аудио которых уже загружено в KV Worker."""
+    return pipeline_call("/api/pipeline/music/check", {}, timeout=60.0)
+
+
+def music_upload(id: str, file: str, duration: Any, audio_base64: str) -> dict[str, Any]:
+    """Загружает аудио трека (base64 M4A) в KV Worker."""
+    payload = {
+        "id": str(id),
+        "file": str(file),
+        "duration": duration,
+        "audioBase64": audio_base64,
+    }
+    return pipeline_call("/api/pipeline/music/upload", payload, timeout=180.0, attempts=2)
 
 
 def rebuild(horizon_hours: int = 24) -> dict[str, Any]:
