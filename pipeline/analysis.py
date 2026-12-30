@@ -28,7 +28,9 @@ from typing import Any
 
 from . import api, audio, capsules, config, editorial, llm, news, speech
 
-ANALYSIS_COOLDOWN_SEC = 55 * 60
+# При часовой частоте запуск в окне :10–:20 успевает подготовить свежий разбор к слоту :40
+# (прошлый разбор был ~час назад). Для «дважды в час» достаточно 25 минут.
+ANALYSIS_COOLDOWN_SEC = 35 * 60
 MIN_SOURCE_CHARS = 100
 MAX_SOURCE_CHARS = 2600
 MAX_TURNS = 10
