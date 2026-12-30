@@ -10,8 +10,7 @@
     "dev:worker": "wrangler dev --config worker/wrangler.jsonc --port 8787 --local",
     "db:migrate:local": "wrangler d1 migrations apply tochka-zvuchit-db --local --config worker/wrangler.jsonc",
     "db:migrate:remote": "wrangler d1 migrations apply tochka-zvuchit-db --remote --config worker/wrangler.jsonc",
-    "deploy:worker": "wrangler deploy --config worker/wrangler.jsonc",
-    "deploy:pages": "wrangler pages deploy public --project-name tochka-zvuchit --branch main"
+    "deploy:worker": "wrangler deploy --config worker/wrangler.jsonc"
   },
   "devDependencies": {
     "wrangler": "^4.177.0"

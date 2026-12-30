@@ -349,25 +349,65 @@ def transcode_music(
         ]
         _run(cmd, timeout=timeout)
 
+    def _measure_encoded() -> dict[str, float]:
+        return loudnorm_measure(out, target_i=target_lufs, target_tp=target_tp, target_lra=target_lra, timeout=timeout)
+
+    def _peak_safe(retry: int) -> bool:
+        """Проверяет true peak после AAC и при необходимости возвращает True для повтора."""
+        if retry >= 2:
+            return False
+        try:
+            enc = _measure_encoded()
+        except AudioError:
+            return False
+        out_tp = enc.get("input_tp", -99.0)
+        out_i = enc.get("input_i", float("-inf"))
+        nonlocal target_i
+        # AAC-кодер может «поднять» истинный пик на 1–3 дБ относительно FLAC,
+        # поэтому держим запас: если пик выше -0.8 dBTP — снижаем целевой уровень.
+        if out_tp > -0.8:
+            drop = (out_tp + 0.8) + 0.3
+            new_target = max(target_lufs - 3.4, target_i - drop)
+            if new_target < target_i - 0.05:
+                target_i = new_target
+                return True
+        # Если пик в норме, но громкость ушла от цели — подправляем (не выше цели).
+        if out_i != float("-inf") and abs(out_i - target_lufs) > 1.2 and out_tp < -1.2:
+            desired = min(target_lufs, target_i + (target_lufs - out_i))
+            if abs(desired - target_i) > 0.2:
+                target_i = desired
+                return True
+        return False
+
     used_linear = False
+    target_i = target_lufs
     try:
         m = loudnorm_measure(src, target_i=target_lufs, target_tp=target_tp, target_lra=target_lra, timeout=timeout)
         measured_i = m.get("input_i", float("-inf"))
         if measured_i == float("-inf") or measured_i < -70.0:
             raise AudioError("исходник слишком тихий/беззвучный для нормализации")
-        flt = (
-            f"loudnorm=I={target_lufs}:TP={target_tp}:LRA={target_lra}:"
-            f"measured_I={measured_i:.2f}:measured_TP={m.get('input_tp', 0.0):.2f}:"
-            f"measured_LRA={m.get('input_lra', 0.0):.2f}:measured_thresh={m.get('input_thresh', -99.0):.2f}:"
-            f"offset={m.get('target_offset', 0.0):.2f}:linear=true:print_format=summary"
-        )
-        _encode(flt)
         used_linear = True
+        for attempt in range(3):
+            flt = (
+                f"loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}:"
+                f"measured_I={measured_i:.2f}:measured_TP={m.get('input_tp', 0.0):.2f}:"
+                f"measured_LRA={m.get('input_lra', 0.0):.2f}:measured_thresh={m.get('input_thresh', -99.0):.2f}:"
+                f"offset={m.get('target_offset', 0.0):.2f}:linear=true:print_format=summary"
+            )
+            _encode(flt)
+            if not _peak_safe(attempt):
+                break
     except AudioError:
         used_linear = False
     if not used_linear or not out.is_file() or out.stat().st_size < 1000:
-        # Мягкий запасной вариант: однопроходный loudnorm.
-        _encode(f"loudnorm=I={target_lufs}:TP={target_tp}:LRA={target_lra}:print_format=summary")
+        # Мягкий запасной вариант: однопроходный loudnorm с проверкой пика после AAC.
+        target_i = target_lufs
+        _encode(f"loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}:print_format=summary")
+        try:
+            if _peak_safe(0):
+                _encode(f"loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}:print_format=summary")
+        except AudioError:
+            pass
     return probe(out)
 
 
