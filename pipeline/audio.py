@@ -1,6 +1,6 @@
 """Аудио-операции на ffmpeg/ffprobe: проверка, нормализация, сборка капсул.
 
-Речь: 48 кГц моно AAC 64 кбит/с с тихим музыкальным фоном.
+Речь: 48 кГц моно AAC 96 кбит/с с тихим музыкальным фоном (−23 дБ относительно голоса).
 Музыка: 48 кГц стерео AAC 96 кбит/с, громкость около -16 LUFS.
 """
 
@@ -192,7 +192,7 @@ def build_capsule_audio(
     min_duration: float = 10.2,
     max_duration: float = 118.0,
 ) -> dict[str, Any]:
-    """Собирает капсулу: голос + тихий музыкальный фон -> AAC 64k моно .m4a."""
+    """Собирает капсулу: голос + тихий музыкальный фон -> AAC 96k моно .m4a."""
     voice = Path(voice_wav)
     out = Path(out_m4a)
     if not voice.is_file():
@@ -212,9 +212,10 @@ def build_capsule_audio(
         apad = f",apad=pad_dur={tail:.3f},atrim=0:{target:.3f}"
     else:
         apad = f",atrim=0:{target:.3f}"
+    # Нейроголосам edge-tts не нужен тяжёлый компрессор: только лёгкий фильтр низа,
+    # чтобы сохранить естественную динамику и мягкий тембр.
     voice_chain = (
-        "[0:a]aresample=48000,highpass=f=70,"
-        "acompressor=threshold=-18dB:ratio=2.5:attack=10:release=140:makeup=2"
+        "[0:a]aresample=48000,highpass=f=70"
         f"{apad},asetpts=PTS-STARTPTS[voice]"
     )
 
@@ -230,9 +231,9 @@ def build_capsule_audio(
             filter_complex = (
                 voice_chain
                 + ";"
-                + "[1:a]aresample=48000,volume=0.10,"
-                + "afade=t=in:st=0:d=0.6,"
-                + f"afade=t=out:st={fade_out_start:.3f}:d=0.8[bed];"
+                + "[1:a]aresample=48000,volume=0.07,"
+                + "afade=t=in:st=0:d=0.8,"
+                + f"afade=t=out:st={fade_out_start:.3f}:d=1.0[bed];"
                 + "[voice][bed]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
                 + f"alimiter=limit=0.95,loudnorm=I={target_i}:TP=-1.5:LRA=9,aresample=48000[a]"
             )
@@ -248,7 +249,7 @@ def build_capsule_audio(
             "-c:a",
             "aac",
             "-b:a",
-            "64k",
+            "96k",
             "-ar",
             "48000",
             "-ac",
@@ -278,6 +279,57 @@ def build_capsule_audio(
         if new_target >= target_i - 0.01:
             break
         target_i = new_target
+    return probe(out)
+
+
+def build_preview_audio(
+    voice_wav: str | os.PathLike[str],
+    out_m4a: str | os.PathLike[str],
+) -> dict[str, Any]:
+    """Голосовая проба для лаборатории: тот же голос и тракт, но без подложки и паддинга.
+
+    Нужна, чтобы в админке слышать чистый тембр/темп/тон без музыкального фона;
+    кодирование и нормализация громкости — как у эфирной капсулы (AAC 96k моно).
+    """
+    voice = Path(voice_wav)
+    out = Path(out_m4a)
+    if not voice.is_file():
+        raise AudioError(f"Нет голосового файла: {voice}")
+    info = probe(voice)
+    if info["duration"] <= 0.2:
+        raise AudioError("Слишком короткая озвучка для пробы")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    filter_complex = (
+        "[0:a]aresample=48000,highpass=f=70,"
+        "alimiter=limit=0.95,loudnorm=I=-16:TP=-1.5:LRA=9,aresample=48000[a]"
+    )
+    cmd = [
+        ffmpeg(),
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(voice),
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        "[a]",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "96k",
+        "-ar",
+        "48000",
+        "-ac",
+        "1",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "ipod",
+        str(out),
+    ]
+    _run(cmd, timeout=180.0)
     return probe(out)
 
 

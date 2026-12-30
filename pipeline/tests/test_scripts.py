@@ -5,9 +5,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from pipeline import capsules
+from pipeline import capsules, newstext
 from pipeline.editorial import Article
-from pipeline.textnorm import normalize_for_tts
 
 NOW = 1_800_000_000
 
@@ -40,67 +39,79 @@ def capsules_label(rubric: str) -> str:
     return rubric_label(rubric)
 
 
-class MainTextTests(unittest.TestCase):
-    def test_short_main_is_title_plus_first_sentence_plus_outro(self):
+class MainFallbackTextTests(unittest.TestCase):
+    def test_fallback_main_is_dialogue_from_clean_title_and_lead(self):
         a = art(
             "banks",
             title="Банкам Беларуси поставили цели на 2027-й – чего ждут по кредитам и вкладам",
-            lead='Новые ориентиры затронут сразу несколько сфер банковской деятельности. "Это важно" для обычных белорусов.',
+            lead="Новые ориентиры затронут сразу несколько сфер банковской деятельности. Изменения заметят и обычные белорусы.",
             sentences=[
                 "Новые ориентиры затронут сразу несколько сфер банковской деятельности.",
-                '"Это важно" для обычных белорусов.',
+                "Изменения заметят и обычные белорусы.",
             ],
         )
-        text = capsules.build_main_text(a)
-        self.assertNotIn("Рубрика", text)
-        self.assertNotIn("Главная тема", text)
-        self.assertNotIn("Дайджест", text)
-        self.assertIn("две тысячи двадцать седьмой", text)
-        self.assertNotIn("2027", text)
-        self.assertIn("Новые ориентиры затронут сразу несколько сфер банковской деятельности.", text)
-        self.assertNotIn("обычных белорусов", text)
-        self.assertTrue(text.endswith("Подробнее — на портале Точка.бай."))
-        self.assertEqual(text.count("Подробнее — на портале Точка.бай."), 1)
+        turns = newstext.fallback_main_turns(title=a.title, lead=a.lead)
+        self.assertGreaterEqual(len(turns), 2)
+        self.assertEqual([t["speaker"] for t in turns], ["A", "B"][: len(turns)] if len(turns) == 2 else ["A", "B", "A"])
+        self.assertEqual(turns[0]["speaker"], "A")
+        self.assertEqual(turns[1]["speaker"], "B")
+        full_text = " ".join(t["text"] for t in turns)
+        self.assertNotIn("чего ждут", full_text)
+        self.assertNotIn("кредитам и вкладам", full_text)
+        # Для edge-tts числа остаются цифрами (не «две тысячи двадцать седьмой»).
+        self.assertIn("2027", full_text)
+        self.assertNotIn("две тысячи двадцать седьмой", full_text)
+        self.assertNotIn("Подробнее — на портале Точка.бай.", full_text)
 
-    def test_extended_main_uses_two_or_three_lead_sentences(self):
+    def test_outro_is_added_once_to_transcript(self):
+        a = art("short", title="В Беларуси изменили правила", lead="Первое полное предложение. Второе полное предложение.")
+        turns = newstext.fallback_main_turns(title=a.title, lead=a.lead)
+        turns = turns + [{"speaker": "A", "text": capsules.PORTAL_OUTRO}]
+        transcript = newstext.main_transcript(turns)
+        self.assertEqual(transcript.count(capsules.PORTAL_OUTRO), 1)
+        self.assertTrue(transcript.splitlines()[-1].startswith("A: Подробнее — на портале Точка.бай."))
+
+    def test_fallback_main_handles_single_short_lead(self):
+        a = art("one", title="Заголовок материала", lead="Одно предложение.", sentences=["Одно предложение."])
+        turns = newstext.fallback_main_turns(title=a.title, lead=a.lead)
+        self.assertGreaterEqual(len(turns), 2)
+        self.assertEqual({t["speaker"] for t in turns}, {"A", "B"})
+        self.assertLessEqual(sum(newstext.word_count(t["text"]) for t in turns), 85)
+
+    def test_fallback_main_does_not_repeat_similar_title_and_lead(self):
         a = art(
-            "ext",
-            title="В Беларуси изменили правила",
-            lead="Первое полное предложение. Второе полное предложение. Третье полное предложение. Четвёртое лишнее.",
+            "same",
+            title="Минск обойдётся без части специалистов",
+            lead="Минск обойдётся без части специалистов. Какие профессии будут востребованы, рассказали в комитете по труду.",
             sentences=[
-                "Первое полное предложение.",
-                "Второе полное предложение.",
-                "Третье полное предложение.",
-                "Четвёртое лишнее.",
+                "Минск обойдётся без части специалистов.",
+                "Какие профессии будут востребованы, рассказали в комитете по труду.",
             ],
         )
-        text = capsules.build_main_text(a, extended=True)
-        self.assertIn("Первое полное предложение.", text)
-        self.assertIn("Второе полное предложение.", text)
-        self.assertIn("Третье полное предложение.", text)
-        self.assertNotIn("Четвёртое лишнее.", text)
-        self.assertTrue(text.endswith("Подробнее — на портале Точка.бай."))
-        self.assertEqual(capsules.build_extended_text(art("one", title="Заголовок", lead="Одно предложение.", sentences=["Одно предложение."])), "")
+        turns = newstext.fallback_main_turns(title=a.title, lead=a.lead)
+        joined = " ".join(t["text"] for t in turns)
+        self.assertEqual(joined.count("Минск обойдётся без части специалистов"), 1)
 
-    def test_main_uses_only_complete_sentences(self):
-        a = art(
-            "truncated",
-            title="Новость с обрезанным анонсом",
-            lead="Первое полное предложение анонса. Второе полное предложение анонса. Обрезанный хвост без точки",
-            sentences=["Первое полное предложение анонса.", "Второе полное предложение анонса."],
+    def test_clean_title_strips_clickbait_and_source_tails(self):
+        self.assertEqual(
+            newstext.clean_title("У БАТЭ сменился владелец — кто взял клуб под своё крыло"),
+            "У БАТЭ сменился владелец.",
         )
-        text = capsules.build_main_text(a)
-        self.assertIn("Первое полное предложение анонса.", text)
-        self.assertNotIn("Второе полное предложение", text)
-        self.assertNotIn("Обрезанный хвост", text)
-        self.assertNotIn("Рубрика", text)
+        self.assertEqual(
+            newstext.clean_title("Банкам поставили цели – чего ждут по кредитам"),
+            "Банкам поставили цели.",
+        )
+        self.assertEqual(newstext.clean_title("Новость дня | tochka.by"), "Новость дня.")
+        self.assertEqual(newstext.clean_title("У БАТЭ сменился владелец — подробности"), "У БАТЭ сменился владелец — подробности.")
 
-    def test_main_script_clipped_to_safe_length(self):
-        long_lead = " ".join(["Длинное предложение про важные изменения в экономике."] * 30)
-        a = art("long", title="Очень длинный материал про изменения в экономике", lead=long_lead, sentences=[long_lead])
-        text = capsules.build_main_text(a)
-        self.assertLess(len(text), 1000)
-        self.assertTrue(text.endswith("Подробнее — на портале Точка.бай."))
+    def test_clean_speech_text_removes_attribution_with_latin(self):
+        cleaned = newstext.clean_speech_text(
+            "Одна из самых обсуждаемых в Голливуде пар объединились в бизнесе: о первой коллаборации актера и модели пишет The Cut."
+        )
+        self.assertIn("объединились в бизнесе", cleaned)
+        self.assertNotIn("The Cut", cleaned)
+        self.assertNotIn("пишет", cleaned)
+        self.assertTrue(cleaned.endswith("."))
 
     def test_main_meta_and_sources(self):
         a = art("banks", title="Заголовок материала достаточной длины", lead="Анонс материала.", published_at=NOW - 5)
@@ -130,20 +141,34 @@ class DigestTextTests(unittest.TestCase):
             art("d", title="Под Вилейкой появился новогодний Диснейленд", lead="Там можно увидеть ледяные скульптуры.", rubric="life"),
         ]
 
-    def test_digest_has_no_announcements_and_one_outro(self):
+    def test_digest_uses_connectors_one_outro_and_raw_numbers(self):
         items = self._items()
-        text = capsules.build_digest_text(items)
+        sources = [{"title": a.title, "lead": a.lead, "context": a.lead} for a in items]
+        texts = newstext.fallback_digest_items(sources)
+        self.assertEqual(len(texts), len(items))
+        text = newstext.build_digest_text(texts, key="|".join(a.guid for a in items))
         self.assertNotIn("Дайджест", text)
         self.assertNotIn("Новости Точки Звучит", text)
         self.assertNotIn("Рубрика", text)
-        for a in items:
-            self.assertIn(normalize_for_tts(a.title), text)
-            self.assertIn(normalize_for_tts(a.sentences[0]), text)
+        for item in texts:
+            self.assertIn(item, text)
+        # Числа остаются цифрами — для edge-tts; словами их раскрывает только резерв.
+        self.assertIn("2027", text)
+        self.assertNotIn("две тысячи двадцать седьмой", text)
+        # Второе предложение в дайджест не попадает.
         self.assertNotIn("Второе предложение", text)
-        self.assertTrue(text.endswith("Подробнее — на портале Точка.бай."))
-        self.assertEqual(text.count("Подробнее — на портале Точка.бай."), 1)
-        self.assertNotIn("2027-й", text)
-        self.assertIn("две тысячи двадцать седьмой", text)
+        self.assertTrue(text.endswith(capsules.PORTAL_OUTRO))
+        self.assertEqual(text.count(capsules.PORTAL_OUTRO), 1)
+        connectors = newstext.pick_digest_connectors("|".join(a.guid for a in items))
+        for prefix in connectors[1:]:
+            self.assertIn(prefix.strip(), text)
+
+    def test_digest_item_connectors_are_deterministic_for_key(self):
+        items = ["Первая короткая новость дня.", "Вторая короткая новость дня.", "Третья короткая новость дня."]
+        a = newstext.build_digest_text(items, key="same")
+        b = newstext.build_digest_text(items, key="same")
+        self.assertEqual(a, b)
+        self.assertEqual(a.count(capsules.PORTAL_OUTRO), 1)
 
     def test_digest_meta_uses_freshest_date_and_all_sources(self):
         items = self._items()
@@ -159,7 +184,7 @@ class DigestTextTests(unittest.TestCase):
         self.assertLessEqual(len(meta["title"]), 240)
 
     def test_empty_digest(self):
-        self.assertEqual(capsules.build_digest_text([]), "")
+        self.assertEqual(newstext.build_digest_text([]), "")
 
 
 class IdTests(unittest.TestCase):

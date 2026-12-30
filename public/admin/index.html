@@ -145,36 +145,157 @@
       <p class="control-sub" id="analysisNote">Разбор готовится с помощью ИИ по 2–4 свежим статьям портала. Если разбора нет или он не прошёл проверку, в слоте звучит обычная главная тема.</p>
     </section>
 
-    <section class="two-col">
-      <article class="card">
-        <div class="card-head-row">
-          <h3>Ближайшие отрезки</h3>
-          <span id="upcomingMeta">—</span>
+    <section class="card listen-card" aria-label="Прослушивание" style="margin-bottom:16px">
+      <div class="card-head-row">
+        <div>
+          <p class="kicker">Прослушивание</p>
+          <h3>Архив и будущий эфир</h3>
         </div>
-        <div class="table-wrap">
-          <table aria-label="Ближайшие отрезки эфира">
-            <thead>
-              <tr>
-                <th>Время</th>
-                <th>Часть суток</th>
-                <th>Слот</th>
-                <th>Речь в начале</th>
-                <th>Музыка</th>
-              </tr>
-            </thead>
-            <tbody id="upcomingBody"></tbody>
-          </table>
-        </div>
-        <div class="empty" id="upcomingEmpty" hidden>Будущих отрезков нет. Нажмите «Пересобрать сетку».</div>
-      </article>
+        <span id="listenMeta">—</span>
+      </div>
+      <div class="listen-tabs" role="tablist" aria-label="Разделы прослушивания">
+        <button class="listen-tab is-active" id="listenTabArchive" type="button" role="tab" aria-selected="true">Были в эфире</button>
+        <button class="listen-tab" id="listenTabUpcoming" type="button" role="tab" aria-selected="false">Будут в эфире <span class="tab-badge" id="listenUpcomingBadge" hidden></span></button>
+      </div>
 
-      <article class="card">
-        <div class="card-head-row">
-          <h3>Очередь капсул</h3>
-          <span id="queueMeta">—</span>
+      <div id="listenArchivePane" role="tabpanel" aria-labelledby="listenTabArchive">
+        <div class="listen-filters">
+          <label class="analysis-field">
+            <span>Тип</span>
+            <select id="listenKind">
+              <option value="">Все капсулы</option>
+              <option value="analysis">Разбор</option>
+              <option value="main">Главная тема</option>
+              <option value="digest">Дайджест</option>
+            </select>
+          </label>
+          <label class="analysis-field">
+            <span>Период</span>
+            <select id="listenPeriod">
+              <option value="all">За всё время</option>
+              <option value="24">За сутки</option>
+              <option value="72">За 72 часа</option>
+            </select>
+          </label>
+          <label class="analysis-field listen-search-field">
+            <span>Поиск по заголовку и тексту</span>
+            <input id="listenQuery" type="search" placeholder="Например, Шагала или БАТЭ" maxlength="80" autocomplete="off">
+          </label>
+          <button class="btn btn-soft" id="btnListenArchiveRefresh" type="button">Обновить</button>
         </div>
-        <div class="capsule-list" id="capsuleList"></div>
-      </article>
+        <div class="listen-list" id="archiveList"></div>
+        <div class="listen-more">
+          <button class="btn btn-soft" id="btnArchiveMore" type="button" hidden>Показать ещё</button>
+        </div>
+      </div>
+
+      <div id="listenUpcomingPane" role="tabpanel" aria-labelledby="listenTabUpcoming" hidden>
+        <div class="listen-upcoming-head">
+          <h4>Ближайшие слоты</h4>
+          <span id="upcomingListenMeta">—</span>
+        </div>
+        <div class="listen-list" id="upcomingScheduledList"></div>
+        <div class="listen-more">
+          <button class="btn btn-soft" id="btnUpcomingMore" type="button" hidden>Показать ещё слоты</button>
+        </div>
+        <div class="listen-upcoming-head">
+          <h4>Ожидают своей очереди</h4>
+          <span id="waitingMeta">—</span>
+        </div>
+        <div class="listen-list" id="upcomingWaitingList"></div>
+      </div>
+    </section>
+
+    <section class="card lab-card" aria-label="Голосовая лаборатория" style="margin-bottom:16px">
+      <div class="card-head-row">
+        <div>
+          <p class="kicker">Голосовая лаборатория</p>
+          <h3>Проба голоса, темпа и тона</h3>
+        </div>
+        <span id="labMeta">edge-tts · тот же тракт, без музыкальной подложки</span>
+      </div>
+      <div class="lab-controls">
+        <label class="analysis-field">
+          <span>Режим</span>
+          <select id="labMode">
+            <option value="single">Одна фраза — один ведущий</option>
+            <option value="dialogue">Диалог A–B</option>
+          </select>
+        </label>
+        <label class="analysis-field">
+          <span>Голос A</span>
+          <select id="labVoiceA">
+            <option value="ru-RU-DmitryNeural" selected>Дмитрий — низкий мягкий (рус.)</option>
+            <option value="en-US-AvaMultilingualNeural">Ава — мягкий женский (мультиязычный)</option>
+            <option value="ru-RU-SvetlanaNeural">Светлана — женский (рус.)</option>
+            <option value="en-US-AndrewMultilingualNeural">Эндрю — мужской (мультиязычный)</option>
+          </select>
+        </label>
+        <label class="analysis-field" id="labVoiceBField">
+          <span>Голос B</span>
+          <select id="labVoiceB">
+            <option value="ru-RU-DmitryNeural">Дмитрий — низкий мягкий (рус.)</option>
+            <option value="en-US-AvaMultilingualNeural" selected>Ава — мягкий женский (мультиязычный)</option>
+            <option value="ru-RU-SvetlanaNeural">Светлана — женский (рус.)</option>
+            <option value="en-US-AndrewMultilingualNeural">Эндрю — мужской (мультиязычный)</option>
+          </select>
+        </label>
+        <label class="analysis-field">
+          <span>Темп</span>
+          <select id="labRate">
+            <option value="-8%">−8%</option>
+            <option value="-4%" selected>−4%</option>
+            <option value="0%">0%</option>
+            <option value="+4%">+4%</option>
+            <option value="+8%">+8%</option>
+          </select>
+        </label>
+        <label class="analysis-field">
+          <span>Тон</span>
+          <select id="labPitch">
+            <option value="-6Hz">−6 Гц</option>
+            <option value="-3Hz" selected>−3 Гц</option>
+            <option value="0Hz">0 Гц</option>
+            <option value="+3Hz">+3 Гц</option>
+            <option value="+6Hz">+6 Гц</option>
+          </select>
+        </label>
+      </div>
+      <label class="lab-text-field">
+        <span id="labTextLabel">Текст пробы</span>
+        <textarea id="labText" rows="4" maxlength="600" spellcheck="false">Белорусский музей получил в дар работы всемирно известного скульптора. Щедрый презент в канун Нового года получил Музей Марка Шагала в Витебске. Подробнее — на портале Точка.бай.</textarea>
+      </label>
+      <p class="control-sub" id="labHint">Один ведущий прочитает весь текст целиком. Числа и даты можно писать цифрами — edge-tts читает их сам.</p>
+      <div class="lab-actions">
+        <button class="btn btn-primary" id="btnLabRun" type="button">Озвучить пробу</button>
+        <span class="lab-status" id="labStatus" role="status"></span>
+      </div>
+      <div class="lab-result" id="labResult" hidden>
+        <audio id="labAudio" controls preload="none"></audio>
+        <span class="lab-result-meta" id="labResultMeta"></span>
+      </div>
+    </section>
+
+    <section class="card" aria-label="Ближайшие отрезки" style="margin-bottom:16px">
+      <div class="card-head-row">
+        <h3>Ближайшие отрезки</h3>
+        <span id="upcomingMeta">—</span>
+      </div>
+      <div class="table-wrap">
+        <table aria-label="Ближайшие отрезки эфира">
+          <thead>
+            <tr>
+              <th>Время</th>
+              <th>Часть суток</th>
+              <th>Слот</th>
+              <th>Речь в начале</th>
+              <th>Музыка</th>
+            </tr>
+          </thead>
+          <tbody id="upcomingBody"></tbody>
+        </table>
+      </div>
+      <div class="empty" id="upcomingEmpty" hidden>Будущих отрезков нет. Нажмите «Пересобрать сетку».</div>
     </section>
 
     <section class="card" aria-label="Журнал событий" style="margin-bottom:16px">
@@ -186,6 +307,15 @@
     </section>
 
     <p class="foot-note">Точка Звучит · пульт редакции · все действия выполняются через защищённый API Cloudflare Worker</p>
+  </div>
+
+  <div class="listen-player" id="listenPlayer" hidden role="region" aria-label="Плеер прослушивания">
+    <div class="lp-head">
+      <span class="lp-kicker">Прослушивание</span>
+      <strong id="listenPlayerTitle">—</strong>
+    </div>
+    <audio id="listenAudio" controls preload="none"></audio>
+    <button class="lp-close" id="btnListenClose" type="button" aria-label="Закрыть плеер" title="Закрыть плеер">×</button>
   </div>
 
   <!-- ======================= MODAL ======================= -->

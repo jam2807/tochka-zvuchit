@@ -959,3 +959,393 @@ test('pipeline article proxy respects allowlist and llm proxy requires AI bindin
   assert.equal(llm.json.content, '{"title":"ok"}');
   assert.equal(llm.json.model, '@cf/meta/llama-3.3-70b-instruct-fp8-fast');
 });
+
+function insertSpeechSegment(db, { id, startsAt, endsAt, slot, capsuleId, capsuleKind, title }) {
+  const payload = {
+    version: 1,
+    daypart: 'day',
+    slot,
+    items: [
+      {
+        id: `c_${capsuleId}`,
+        kind: 'speech',
+        capsuleId,
+        capsuleKind,
+        title: title || `Капсула ${capsuleId}`,
+        duration: 20,
+        startSec: 0,
+      },
+    ],
+  };
+  db.prepare(
+    `INSERT INTO segments (id, starts_at, ends_at, kind, payload, built_at, built_by)
+     VALUES (?, ?, ?, 'regular', ?, ?, 'test')`,
+  )
+    .bind(id, startsAt, endsAt, JSON.stringify(payload), startsAt)
+    .run();
+}
+
+test('admin listening room: archive, 72h aired mapping, future slots and full waiting queue', async () => {
+  const env = createEnv();
+  const now = Math.floor(Date.now() / 1000);
+  const longVoice = 'edge:ru-RU-DmitryNeural+edge:en-US-AvaMultilingualNeural';
+  assert.ok(longVoice.length > 40 && longVoice.length <= 120);
+
+  insertCapsule(env.DB, {
+    id: 'main_aired',
+    kind: 'main',
+    title: 'Музей получил работы скульптора',
+    text: 'A: Музей получил работы.\nB: Подарок передали в канун праздника.\nA: Подробнее — на портале Точка.бай.',
+    rubric: 'Культура',
+    voice: longVoice,
+    duration: 24,
+    createdAt: now - 2000,
+    link: 'https://tochka.by/articles/life/museum/',
+    sources: [{ guid: 'g1', title: 'Музей', link: 'https://tochka.by/articles/life/museum/' }],
+  });
+  insertCapsule(env.DB, {
+    id: 'main_queued',
+    kind: 'main',
+    title: 'Банки ждут перемены',
+    text: 'A: Банки ждут перемены.\nB: Новые правила вступят в силу.',
+    rubric: 'Деньги',
+    voice: longVoice,
+    duration: 22,
+    createdAt: now - 1500,
+  });
+  insertCapsule(env.DB, {
+    id: 'digest_queued',
+    kind: 'digest',
+    title: 'Дайджест: три темы дня',
+    text: 'Три темы дня. Подробнее — на портале Точка.бай.',
+    rubric: 'Дайджест',
+    voice: 'edge:ru-RU-DmitryNeural',
+    duration: 35,
+    createdAt: now - 1400,
+  });
+  insertCapsule(env.DB, {
+    id: 'main_waiting',
+    kind: 'main',
+    title: 'Новая тема в запасе',
+    text: 'A: Новая тема в запасе.\nB: Она выйдет после расписания.',
+    rubric: 'Общество',
+    voice: longVoice,
+    duration: 19,
+    createdAt: now - 100,
+  });
+  insertCapsule(env.DB, {
+    id: 'analysis_waiting',
+    kind: 'analysis',
+    title: 'Разбор: что изменится',
+    text: 'A: Что изменится?\nB: Обсудим по материалам портала.',
+    rubric: 'Разбор',
+    voice: longVoice,
+    duration: 60,
+    createdAt: now - 200,
+  });
+  insertCapsule(env.DB, {
+    id: 'old_inactive',
+    kind: 'main',
+    title: 'Старая капсула из архива',
+    text: 'A: Старая капсула.\nB: Давно не в эфире.',
+    rubric: 'Архив',
+    voice: 'silero:baya',
+    duration: 18,
+    createdAt: now - 90 * 3600,
+    active: 0,
+  });
+  await env.CAPSULES.put('capsule:main_waiting', sampleM4a(9000, 3), { metadata: { contentType: 'audio/mp4' } });
+
+  // Aired segment inside the 72h window, future scheduled slots.
+  insertSpeechSegment(env.DB, {
+    id: 'seg_past',
+    startsAt: now - 1500,
+    endsAt: now - 900,
+    slot: 'main',
+    capsuleId: 'main_aired',
+    capsuleKind: 'main',
+    title: 'Музей получил работы скульптора',
+  });
+  insertSpeechSegment(env.DB, {
+    id: 'seg_future_1',
+    startsAt: now + 600,
+    endsAt: now + 1200,
+    slot: 'main',
+    capsuleId: 'main_queued',
+    capsuleKind: 'main',
+    title: 'Банки ждут перемены',
+  });
+  insertSpeechSegment(env.DB, {
+    id: 'seg_future_2',
+    startsAt: now + 1200,
+    endsAt: now + 1800,
+    slot: 'digest',
+    capsuleId: 'digest_queued',
+    capsuleKind: 'digest',
+    title: 'Дайджест: три темы дня',
+  });
+
+  // Admin token is required.
+  assert.equal((await call(env, '/api/admin/capsules?view=archive')).res.status, 401);
+
+  const archive = await call(env, '/api/admin/capsules?view=archive', { token: env.ADMIN_TOKEN });
+  assert.equal(archive.res.status, 200);
+  assert.equal(archive.json.view, 'archive');
+  assert.equal(archive.json.total, 6);
+  const byId = Object.fromEntries(archive.json.items.map((i) => [i.id, i]));
+  assert.equal(byId.main_aired.status, 'aired');
+  assert.equal(byId.main_aired.airedAt, now - 1500);
+  assert.equal(byId.main_queued.status, 'queued');
+  assert.equal(byId.main_queued.futureAt, now + 600);
+  assert.equal(byId.digest_queued.status, 'queued');
+  assert.equal(byId.main_waiting.status, 'waiting');
+  assert.equal(byId.analysis_waiting.status, 'waiting');
+  assert.equal(byId.old_inactive.status, 'archived');
+  // Transcripts and long edge voices are returned for all capsule kinds.
+  assert.ok(byId.main_aired.text.includes('\nB:'));
+  assert.equal(byId.main_aired.voice, longVoice);
+  assert.equal(byId.main_aired.audioUrl, '/api/audio/capsule/main_aired.m4a');
+  assert.equal(byId.main_aired.sources.length, 1);
+
+  // Filters: kind, Cyrillic text search, period, pagination.
+  const filtered = await call(env, '/api/admin/capsules?view=archive&kind=main&q=' + encodeURIComponent('банки') + '&period=24', {
+    token: env.ADMIN_TOKEN,
+  });
+  assert.equal(filtered.json.total, 1);
+  assert.equal(filtered.json.items[0].id, 'main_queued');
+
+  const period = await call(env, '/api/admin/capsules?view=archive&period=24', { token: env.ADMIN_TOKEN });
+  assert.ok(!period.json.items.some((i) => i.id === 'old_inactive'), 'старая капсула вне 24 часов');
+
+  const page1 = await call(env, '/api/admin/capsules?view=archive&limit=2&offset=0', { token: env.ADMIN_TOKEN });
+  assert.equal(page1.json.items.length, 2);
+  assert.equal(page1.json.total, 6);
+  assert.equal(page1.json.hasMore, true);
+  const page2 = await call(env, '/api/admin/capsules?view=archive&limit=2&offset=2', { token: env.ADMIN_TOKEN });
+  assert.equal(page2.json.items.length, 2);
+  assert.notEqual(page1.json.items[0].id, page2.json.items[0].id);
+
+  // Audio of an inactive/archived or waiting capsule is still streamed from KV.
+  const audio = await raw(env, '/api/audio/capsule/main_waiting.m4a');
+  assert.equal(audio.status, 200);
+  assert.equal(audio.headers.get('Content-Type'), 'audio/mp4');
+  assert.equal((await raw(env, '/api/audio/capsule/unknown.m4a')).status, 404);
+
+  // Upcoming: scheduled slots + the entire active stock still waiting.
+  const upcoming = await call(env, '/api/admin/capsules?view=upcoming', { token: env.ADMIN_TOKEN });
+  assert.equal(upcoming.res.status, 200);
+  assert.equal(upcoming.json.view, 'upcoming');
+  assert.equal(upcoming.json.scheduledTotal, 2);
+  assert.deepEqual(upcoming.json.scheduled.map((s) => s.id), ['main_queued', 'digest_queued']);
+  assert.equal(upcoming.json.scheduled[0].startsAt, now + 600);
+  assert.equal(upcoming.json.scheduled[0].endsAt, now + 1200);
+  assert.ok(upcoming.json.scheduled[0].slotLabel);
+  assert.equal(upcoming.json.scheduled[1].slotLabel, 'Дайджест');
+  // В активном запасе — все активные капсулы вне расписания: и новые, и уже звучавшие ранее.
+  assert.equal(upcoming.json.queueTotal, 3);
+  assert.deepEqual(upcoming.json.waiting.map((w) => w.id), ['main_waiting', 'analysis_waiting', 'main_aired']);
+  assert.equal(upcoming.json.waiting[0].position, 1);
+  assert.equal(upcoming.json.waiting[1].position, 2);
+  assert.ok(Number.isFinite(upcoming.json.waiting[0].estimatedAt), 'оценка времени для главной темы');
+  assert.ok(Number.isFinite(upcoming.json.waiting[1].estimatedAt), 'оценка времени для разбора');
+  assert.ok(Number.isFinite(upcoming.json.waiting[2].estimatedAt), 'оценка времени для уже звучавшей темы');
+  assert.equal(upcoming.json.waiting[0].audioUrl, '/api/audio/capsule/main_waiting.m4a');
+  // Inactive capsules are not part of the active waiting stock.
+  assert.ok(!upcoming.json.waiting.some((w) => w.id === 'old_inactive'));
+
+  // Newest waiting item is estimated earlier than the next one of the same kind only when slots differ:
+  // check the analysis estimate falls on a :40 Minsk slot.
+  const minskMinute = Math.floor((upcoming.json.waiting[1].estimatedAt + 3 * 3600) / 60) % 60;
+  assert.equal(minskMinute, 40);
+});
+
+test('pipeline ingest keeps multiline transcripts and accepts long edge dialogue voice ids', async () => {
+  const env = createEnv();
+  const longVoice = 'edge:ru-RU-DmitryNeural+edge:en-US-AvaMultilingualNeural';
+  const text = 'A: Первая реплика ведущего.\nB: Вторая реплика соведущей.\nA: Подробнее — на портале Точка.бай.';
+  const res = await call(env, '/api/pipeline/ingest', {
+    method: 'POST',
+    token: env.PIPELINE_TOKEN,
+    body: {
+      capsules: [
+        {
+          id: 'main_edge_1',
+          kind: 'main',
+          title: 'Диалог на новых голосах',
+          text,
+          rubric: 'Общество',
+          voice: longVoice,
+          duration: 26,
+          audioBase64: Buffer.from(sampleM4a(9000, 5)).toString('base64'),
+        },
+      ],
+    },
+  });
+  assert.equal(res.res.status, 200);
+  const row = env.DB.prepare('SELECT text, voice FROM capsules WHERE id = ?').bind('main_edge_1').first();
+  assert.equal(row.text, text);
+  assert.ok(row.text.includes('\nB:'));
+  assert.equal(row.voice, longVoice);
+});
+
+test('voice lab: admin preview dispatch, validation, pipeline result upload and audio streaming', async () => {
+  const env = createEnv({ GITHUB_TOKEN: 'test-github-token' });
+  const posts = [];
+  const handler = async (url, init) => {
+    posts.push({ url, init });
+    return new Response(null, { status: 204 });
+  };
+
+  assert.equal((await call(env, '/api/admin/voice-preview', { method: 'POST', body: { mode: 'single', text: 'Текст пробы' } })).res.status, 401);
+
+  // Invalid requests never reach GitHub.
+  const badBodies = [
+    { mode: 'choir', text: 'Текст пробы для лаборатории.' },
+    { mode: 'single', text: 'Ок' },
+    { mode: 'single', text: 'Текст пробы для лаборатории.', voiceA: 'aidar' },
+    { mode: 'single', text: 'Текст пробы для лаборатории.', rate: 'быстро' },
+    { mode: 'dialogue', text: 'Одна строка без второй реплики.' },
+    { mode: 'dialogue', text: 'A: Первая реплика.\nA: Вторая реплика.' },
+  ];
+  await withFetch(handler, async () => {
+    for (const body of badBodies) {
+      const r = await call(env, '/api/admin/voice-preview', { method: 'POST', token: env.ADMIN_TOKEN, body });
+      assert.equal(r.res.status, 400, JSON.stringify(body));
+    }
+    assert.equal(posts.length, 0);
+  });
+
+  let previewId = '';
+  await withFetch(handler, async () => {
+    const res = await call(env, '/api/admin/voice-preview', {
+      method: 'POST',
+      token: env.ADMIN_TOKEN,
+      body: {
+        mode: 'single',
+        text: 'В 2027 году в Минске откроют новый центр. Подробнее — на портале Точка.бай.',
+        voiceA: 'ru-RU-SvetlanaNeural',
+        voiceB: 'en-US-AvaMultilingualNeural',
+        rate: '0%',
+        pitch: '-3',
+      },
+    });
+    assert.equal(res.res.status, 202);
+    previewId = res.json.id;
+    assert.match(previewId, /^pv_[a-z0-9]{16}$/);
+    assert.equal(res.json.status, 'queued');
+  });
+  assert.equal(posts.length, 1);
+  assert.match(posts[0].url, /\/actions\/workflows\/voice-preview\.yml\/dispatches$/);
+  const ghBody = JSON.parse(posts[0].init.body);
+  assert.equal(ghBody.ref, 'main');
+  assert.equal(ghBody.inputs.preview_id, previewId);
+  assert.equal(ghBody.inputs.mode, 'single');
+  assert.equal(ghBody.inputs.voice_a, 'ru-RU-SvetlanaNeural');
+  assert.equal(ghBody.inputs.rate, '+0%');
+  assert.equal(ghBody.inputs.pitch, '-3Hz');
+  const sentPayload = JSON.parse(ghBody.inputs.payload);
+  assert.ok(sentPayload.text.includes('В 2027 году'));
+  assert.equal(posts[0].init.headers.Authorization, 'Bearer test-github-token');
+
+  // Status while queued: no audio yet.
+  const queued = await call(env, `/api/admin/voice-preview/${previewId}`, { token: env.ADMIN_TOKEN });
+  assert.equal(queued.res.status, 200);
+  assert.equal(queued.json.status, 'queued');
+  assert.equal(queued.json.audioUrl, null);
+  assert.equal((await call(env, '/api/admin/voice-preview/pv_unknown0001', { token: env.ADMIN_TOKEN })).res.status, 404);
+  assert.equal((await call(env, `/api/admin/voice-preview/${previewId}`)).res.status, 401);
+
+  // Pipeline cannot upload without its token; bad id/status rejected.
+  const doneBody = {
+    id: previewId,
+    status: 'done',
+    audioBase64: 'data:audio/mp4;base64,' + Buffer.from(sampleM4a(4000, 9)).toString('base64'),
+    duration: 1.8,
+    voice: 'edge:ru-RU-SvetlanaNeural',
+    engine: 'edge',
+    mode: 'single',
+    rate: '+0%',
+    pitch: '-3Hz',
+  };
+  assert.equal((await call(env, '/api/pipeline/voice-preview', { method: 'POST', body: doneBody })).res.status, 401);
+  assert.equal(
+    (await call(env, '/api/pipeline/voice-preview', { method: 'POST', token: env.PIPELINE_TOKEN, body: { ...doneBody, id: 'bad' } })).res.status,
+    400,
+  );
+  assert.equal(
+    (await call(env, '/api/pipeline/voice-preview', { method: 'POST', token: env.PIPELINE_TOKEN, body: { ...doneBody, status: 'weird' } })).res.status,
+    400,
+  );
+  const uploaded = await call(env, '/api/pipeline/voice-preview', { method: 'POST', token: env.PIPELINE_TOKEN, body: doneBody });
+  assert.equal(uploaded.res.status, 200);
+  assert.equal(uploaded.json.status, 'done');
+
+  const ready = await call(env, `/api/admin/voice-preview/${previewId}`, { token: env.ADMIN_TOKEN });
+  assert.equal(ready.json.status, 'done');
+  assert.equal(ready.json.audioUrl, `/api/audio/preview/${previewId}.m4a`);
+  assert.equal(ready.json.voice, 'edge:ru-RU-SvetlanaNeural');
+  assert.equal(ready.json.engine, 'edge');
+  assert.equal(ready.json.duration, 1.8);
+
+  const audio = await raw(env, `/api/audio/preview/${previewId}.m4a`);
+  assert.equal(audio.status, 200);
+  assert.equal(audio.headers.get('Content-Type'), 'audio/mp4');
+  assert.equal(audio.headers.get('Cache-Control'), 'private, no-store');
+  assert.equal((await audio.arrayBuffer()).byteLength, 4000);
+  const ranged = await raw(env, `/api/audio/preview/${previewId}.m4a`, { headers: { Range: 'bytes=0-99' } });
+  assert.equal(ranged.status, 206);
+  assert.equal((await ranged.arrayBuffer()).byteLength, 100);
+
+  // Dialogue preview: lines are parsed into A/B turns for the workflow.
+  posts.length = 0;
+  let dialogueId = '';
+  await withFetch(handler, async () => {
+    const res = await call(env, '/api/admin/voice-preview', {
+      method: 'POST',
+      token: env.ADMIN_TOKEN,
+      body: {
+        mode: 'dialogue',
+        text: 'A: Первая реплика ведущего.\nВторая реплика без метки.\nA: Третья реплика ведущего.',
+        voiceA: 'ru-RU-DmitryNeural',
+        voiceB: 'en-US-AvaMultilingualNeural',
+        rate: '-4%',
+        pitch: '-3Hz',
+      },
+    });
+    assert.equal(res.res.status, 202);
+    dialogueId = res.json.id;
+  });
+  const dialogueInputs = JSON.parse(posts[0].init.body).inputs;
+  assert.equal(dialogueInputs.mode, 'dialogue');
+  assert.deepEqual(JSON.parse(dialogueInputs.payload).turns, [
+    { speaker: 'A', text: 'Первая реплика ведущего.' },
+    { speaker: 'B', text: 'Вторая реплика без метки.' },
+    { speaker: 'A', text: 'Третья реплика ведущего.' },
+  ]);
+
+  // Workflow error result is shown in status.
+  const errRes = await call(env, '/api/pipeline/voice-preview', {
+    method: 'POST',
+    token: env.PIPELINE_TOKEN,
+    body: { id: dialogueId, status: 'error', message: 'edge-tts: connection closed' },
+  });
+  assert.equal(errRes.res.status, 200);
+  const failed = await call(env, `/api/admin/voice-preview/${dialogueId}`, { token: env.ADMIN_TOKEN });
+  assert.equal(failed.json.status, 'error');
+  assert.equal(failed.json.message, 'edge-tts: connection closed');
+  assert.equal(failed.json.audioUrl, null);
+
+  // Without GITHUB_TOKEN the dispatch fails cleanly and does not leave a stale preview.
+  const envNoGh = createEnv();
+  await withFetch(async () => new Response('Конфигурация', { status: 500 }), async () => {
+    const noGh = await call(envNoGh, '/api/admin/voice-preview', {
+      method: 'POST',
+      token: envNoGh.ADMIN_TOKEN,
+      body: { mode: 'single', text: 'Текст пробы для лаборатории.' },
+    });
+    assert.equal(noGh.res.status, 503);
+    assert.equal(noGh.json.error, 'dispatch_failed');
+  });
+  const kvKeys = [...envNoGh.CAPSULES.map.keys()].filter((k) => k.startsWith('preview:'));
+  assert.equal(kvKeys.length, 0, 'неудачный dispatch не оставляет запись пробы');
+});

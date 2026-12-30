@@ -1,19 +1,23 @@
-"""Озвучка текста через Piper CLI: голос dmitri, запасной — denis.
+"""Озвучка текста: edge-tts (нейроголоса) → Silero v5_ru → Piper.
 
-Пакеты Python piper не используются (на Windows они падают). Скачиваем
-официальный релиз Piper и голоса rhasspy/piper-voices, конфиг голоса чистим
-от многокодовых фонем, из-за которых падает русский dmitri.
+Основной движок — edge-tts (неофициальный бесплатный доступ к голосам Microsoft,
+без ключей). При сбое сети/сервиса автоматически включается локальный Silero
+v5_ru, затем Piper. Piper скачивается официальным релизом (пакеты Python piper
+на Windows падают), голоса — из rhasspy/piper-voices с очисткой конфига.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import wave
 import zipfile
 from pathlib import Path
@@ -26,7 +30,31 @@ PRIMARY_VOICE = "dmitri"
 FALLBACK_VOICE = "denis"
 VALID_VOICES = ("dmitri", "denis")
 
-# Silero TTS v5_ru (CC BY-NC 4.0) — основной движок; Piper остаётся техническим fallback.
+# edge-tts — основной движок. Голоса: A — низкий мягкий мужской (Dmitry),
+# B — мягкий женский мультиязычный (Ava); резервные — Svetlana и Andrew.
+EDGE_VOICES = (
+    "ru-RU-DmitryNeural",
+    "en-US-AvaMultilingualNeural",
+    "ru-RU-SvetlanaNeural",
+    "en-US-AndrewMultilingualNeural",
+)
+EDGE_DEFAULT_VOICE = "ru-RU-DmitryNeural"
+EDGE_FALLBACK_VOICE = "ru-RU-SvetlanaNeural"
+EDGE_DIALOGUE_VOICES = {"A": "ru-RU-DmitryNeural", "B": "en-US-AvaMultilingualNeural"}
+EDGE_DIALOGUE_FALLBACKS = {"A": "en-US-AndrewMultilingualNeural", "B": "ru-RU-SvetlanaNeural"}
+EDGE_FALLBACK_VOICE_NAMES = {
+    "ru-RU-DmitryNeural": "en-US-AndrewMultilingualNeural",
+    "en-US-AvaMultilingualNeural": "ru-RU-SvetlanaNeural",
+    "ru-RU-SvetlanaNeural": "en-US-AvaMultilingualNeural",
+    "en-US-AndrewMultilingualNeural": "ru-RU-DmitryNeural",
+}
+EDGE_DEFAULT_RATE = "-4%"
+EDGE_DEFAULT_PITCH = "-3Hz"
+EDGE_DEFAULT_VOLUME = "+0%"
+EDGE_ATTEMPTS = 3
+EDGE_RETRY_DELAY = 1.0
+
+# Silero TTS v5_ru (CC BY-NC 4.0) — первый резервный движок; Piper — технический fallback.
 SILERO_SPEAKERS = ("aidar", "baya", "kseniya", "xenia", "eugene")
 SILERO_DEFAULT_VOICE = "baya"
 SILERO_DIALOGUE_VOICES = {"A": "aidar", "B": "baya"}
@@ -354,7 +382,298 @@ def _concat_wavs(parts: list[Path], out_path: Path, *, gap_sec: float = 0.16, le
 
 
 def default_engine() -> str:
+    # «auto» = edge-tts → Silero → Piper. Можно закрепить движок через TZ_TTS_ENGINE.
     return (config.env("TZ_TTS_ENGINE", "auto") or "auto").strip().lower()
+
+
+# ---------------------------------------------------------------------------
+# edge-tts (основной движок)
+# ---------------------------------------------------------------------------
+
+
+def _allowed_edge_voice(value: str | None) -> str | None:
+    v = (value or "").strip()
+    return v if v in EDGE_VOICES else None
+
+
+def _normalize_edge_adjust(value: Any, *, unit: str, default: str) -> str:
+    """Приводит темп/тон к формату edge-tts: «-4%», «+0%», «-3Hz»."""
+    s = str(value if value is not None else "").strip().replace(" ", "")
+    if not s:
+        return default
+    m = re.fullmatch(r"([+-]?\d{1,3})(%|Hz)?", s, flags=re.IGNORECASE)
+    if not m:
+        return default
+    suffix = m.group(2) or unit
+    if suffix.lower() != unit.lower():
+        return default
+    n = int(m.group(1))
+    if abs(n) > 50:
+        return default
+    return f"{n:+d}{unit}"
+
+
+def _edge_rate(override: Any = None) -> str:
+    value = override if override is not None else config.env("TZ_EDGE_RATE")
+    return _normalize_edge_adjust(value, unit="%", default=EDGE_DEFAULT_RATE)
+
+
+def _edge_pitch(override: Any = None) -> str:
+    value = override if override is not None else config.env("TZ_EDGE_PITCH")
+    return _normalize_edge_adjust(value, unit="Hz", default=EDGE_DEFAULT_PITCH)
+
+
+def _edge_volume(override: Any = None) -> str:
+    value = override if override is not None else config.env("TZ_EDGE_VOLUME")
+    return _normalize_edge_adjust(value, unit="%", default=EDGE_DEFAULT_VOLUME)
+
+
+def _resolve_edge_voice(explicit: str | None = None, *, role: str | None = None) -> str:
+    if role:
+        role = role.upper()
+        env_key = "TZ_EDGE_VOICE_A" if role == "A" else "TZ_EDGE_VOICE_B"
+        return (
+            _allowed_edge_voice(explicit)
+            or _allowed_edge_voice(config.env(env_key))
+            or EDGE_DIALOGUE_VOICES.get(role, EDGE_DEFAULT_VOICE)
+        )
+    return (
+        _allowed_edge_voice(explicit)
+        or _allowed_edge_voice(config.env("TZ_EDGE_VOICE"))
+        or EDGE_DEFAULT_VOICE
+    )
+
+
+def _edge_candidates(primary: str, *, role: str | None = None) -> list[str]:
+    cands = [primary]
+    if role:
+        role = role.upper()
+        env_key = "TZ_EDGE_FALLBACK_VOICE_A" if role == "A" else "TZ_EDGE_FALLBACK_VOICE_B"
+        fallback = _allowed_edge_voice(config.env(env_key)) or EDGE_DIALOGUE_FALLBACKS.get(role, EDGE_FALLBACK_VOICE)
+    else:
+        fallback = (
+            _allowed_edge_voice(config.env("TZ_EDGE_VOICE_FALLBACK"))
+            or EDGE_FALLBACK_VOICE_NAMES.get(primary)
+            or EDGE_FALLBACK_VOICE
+        )
+    if fallback and fallback not in cands:
+        cands.append(fallback)
+    return cands
+
+
+def _synth_edge_audio(
+    text: str,
+    *,
+    voice: str,
+    out_mp3: Path,
+    rate: str,
+    pitch: str,
+    volume: str,
+    timeout: float,
+) -> None:
+    """Один вызов edge-tts: сохраняет MP3 (24 кГц, 48 кбит/с моно)."""
+    try:
+        import edge_tts  # type: ignore
+    except Exception as exc:  # noqa: BLE001
+        raise SpeechError(f"edge-tts не установлен: {type(exc).__name__}") from None
+
+    async def _run() -> None:
+        communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch, volume=volume)
+        await asyncio.wait_for(communicate.save(str(out_mp3)), timeout=timeout)
+
+    try:
+        asyncio.run(_run())
+    except Exception as exc:  # noqa: BLE001
+        raise SpeechError(f"{type(exc).__name__}: {str(exc)[:170]}") from None
+    if not out_mp3.is_file() or out_mp3.stat().st_size < 600:
+        raise SpeechError("сервис вернул пустое аудио")
+
+
+def _mp3_to_wav(src: Path, dst: Path, *, timeout: float = 120.0) -> None:
+    cmd = [
+        config.ffmpeg_bin(),
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src),
+        "-vn",
+        "-ar",
+        "48000",
+        "-ac",
+        "1",
+        "-c:a",
+        "pcm_s16le",
+        str(dst),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+    except FileNotFoundError:
+        raise SpeechError("Не найден ffmpeg для обработки аудио edge-tts") from None
+    except subprocess.TimeoutExpired:
+        raise SpeechError("ffmpeg не успел обработать аудио edge-tts") from None
+    if proc.returncode != 0 or not dst.is_file() or dst.stat().st_size < 1000:
+        err = proc.stderr.decode("utf-8", errors="replace")
+        tail = " | ".join(line.strip() for line in err.strip().splitlines()[-2:])
+        raise SpeechError(f"ffmpeg не преобразовал MP3 edge-tts: {tail[:220]}")
+
+
+_EDGE_ABBREV_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"км²", re.IGNORECASE), "квадратных километров"),
+    (re.compile(r"(?<![а-яa-z])м²|(?<![а-яa-z])м2(?![а-яa-z0-9])", re.IGNORECASE), "квадратных метров"),
+    (re.compile(r"(?<![а-яa-z])(\d[\d,.]*)\s*га(?![а-яa-z])", re.IGNORECASE), r"\1 гектаров"),
+    (re.compile(r"(?<![а-яa-z])л\.?\s*с\.?", re.IGNORECASE), "лошадиных сил"),
+    (re.compile(r"(?<![а-яa-z])тыс\.?(?![а-яa-z])", re.IGNORECASE), "тысяч"),
+    (re.compile(r"(?<![а-яa-z])млн\.?(?![а-яa-z])", re.IGNORECASE), "миллионов"),
+    (re.compile(r"(?<![а-яa-z])млрд\.?(?![а-яa-z])", re.IGNORECASE), "миллиардов"),
+    (re.compile(r"(?<![а-яa-z])руб\.?(?![а-яa-z])", re.IGNORECASE), "рублей"),
+    (re.compile(r"€"), "евро"),
+    (re.compile(r"₽"), "рублей"),
+    (re.compile(r"\$"), "долларов"),
+    (re.compile(r"°\s*C(?![а-яa-z])", re.IGNORECASE), "градусов Цельсия"),
+    (re.compile(r"№\s*"), "номер "),
+    (re.compile(r"(?<![а-яa-z])и\s+т\.\s*д\.(?![а-яa-z])", re.IGNORECASE), "и так далее"),
+    (re.compile(r"(?<![а-яa-z])и\s+т\.\s*п\.(?![а-яa-z])", re.IGNORECASE), "и тому подобное"),
+    (re.compile(r"(?<![а-яa-z])т\.\s*е\.(?![а-яa-z])", re.IGNORECASE), "то есть"),
+    (re.compile(r"&"), " и "),
+)
+
+
+def prepare_for_edge(text: str) -> str:
+    """Лёгкая подготовка текста для edge-tts: числа остаются цифрами, сокращения раскрываются.
+
+    Нужна, чтобы «м²», «л.с.», «тыс.», «€» и т.п. не читались по буквам; числа,
+    даты и проценты edge-tts произносит сам и правильно.
+    """
+    s = re.sub(r"\s+", " ", (text or "")).strip()
+    if not s:
+        return ""
+    s = s.replace("–", " — ").replace("‑", "-")
+    s = re.sub(r"\s+—\s+", " — ", s)
+    for pat, repl in _EDGE_ABBREV_RULES:
+        s = pat.sub(repl, s)
+    s = re.sub(r"\s+([,.;:!?…])", r"\1", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def _synth_edge_turn(
+    text: str,
+    *,
+    role: str | None,
+    explicit_voice: str | None,
+    out_wav: Path,
+    work_dir: Path,
+    index: int,
+    rate: str,
+    pitch: str,
+    volume: str,
+    timeout: float,
+) -> tuple[str, bool]:
+    """Озвучивает одну реплику edge-tts с повторами и резервным голосом.
+
+    Возвращает (использованный голос, был ли использован резервный голос).
+    """
+    text = prepare_for_edge(text)
+    primary = _resolve_edge_voice(explicit_voice, role=role)
+    candidates = _edge_candidates(primary, role=role)
+    errors: list[str] = []
+    for ci, voice in enumerate(candidates):
+        attempts = EDGE_ATTEMPTS if ci == 0 else 1
+        for attempt in range(1, attempts + 1):
+            mp3 = work_dir / f"edge_{index:03d}_{ci}_{attempt}.mp3"
+            try:
+                _synth_edge_audio(text, voice=voice, out_mp3=mp3, rate=rate, pitch=pitch, volume=volume, timeout=timeout)
+                _mp3_to_wav(mp3, out_wav, timeout=min(120.0, max(30.0, timeout)))
+                return voice, ci > 0
+            except Exception as exc:  # noqa: BLE001 — пробуем ещё раз / резервный голос
+                errors.append(f"{voice}: {exc}")
+                _log(f"edge-tts {voice}, попытка {attempt}/{attempts}: {str(exc)[:180]}")
+                try:
+                    mp3.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if attempt < attempts:
+                    time.sleep(EDGE_RETRY_DELAY * (2 ** (attempt - 1)))
+        if ci == 0 and len(candidates) > 1:
+            _log(f"edge-tts: голос {voice} не ответил, пробую резервный {candidates[1]}")
+    raise SpeechError("edge-tts не озвучил текст: " + "; ".join(errors[-4:]))
+
+
+def _synth_with_edge(
+    *,
+    text: str,
+    work_dir: Path,
+    out_path: Path,
+    edge_voice: str | None,
+    rate: str,
+    pitch: str,
+    volume: str,
+    timeout: float,
+) -> tuple[float, str, bool]:
+    part = work_dir / "edge_single.wav"
+    used_voice, fallback_voice = _synth_edge_turn(
+        text,
+        role=None,
+        explicit_voice=edge_voice,
+        out_wav=part,
+        work_dir=work_dir,
+        index=0,
+        rate=rate,
+        pitch=pitch,
+        volume=volume,
+        timeout=timeout,
+    )
+    duration = _concat_wavs([part], out_path, gap_sec=0.0, lead_sec=0.08, tail_sec=0.32)
+    return duration, used_voice, fallback_voice
+
+
+def _synth_with_edge_dialogue(
+    *,
+    clean: list[tuple[str, str]],
+    roles: list[str],
+    explicit_voices: dict[str, str] | None,
+    work_dir: Path,
+    out_path: Path,
+    rate: str,
+    pitch: str,
+    volume: str,
+    timeout: float,
+) -> tuple[float, dict[str, str], bool]:
+    parts: list[Path] = []
+    used_map: dict[str, str] = {}
+    fallback_any = False
+    for i, (role, text) in enumerate(clean):
+        part = work_dir / f"edge_turn_{i:03d}.wav"
+        voice, used_fallback = _synth_edge_turn(
+            text,
+            role=role,
+            explicit_voice=(explicit_voices or {}).get(role),
+            out_wav=part,
+            work_dir=work_dir,
+            index=i,
+            rate=rate,
+            pitch=pitch,
+            volume=volume,
+            timeout=timeout,
+        )
+        parts.append(part)
+        used_map[role] = voice
+        fallback_any = fallback_any or used_fallback
+    duration = _concat_wavs(parts, out_path, gap_sec=0.40, lead_sec=0.08, tail_sec=0.32)
+    return duration, used_map, fallback_any
+
+
+# ---------------------------------------------------------------------------
+# Silero TTS v5_ru (первый резервный движок)
+# ---------------------------------------------------------------------------
 
 
 def _resolve_silero_voice(voice: str | None = None, *, role: str | None = None) -> str:
@@ -505,14 +824,20 @@ def synthesize(
     length_scale: float = 0.95,
     timeout: float = 240.0,
     normalize: bool = True,
+    edge_voice: str | None = None,
+    edge_rate: str | None = None,
+    edge_pitch: str | None = None,
+    allow_fallback: bool = True,
 ) -> dict[str, Any]:
-    """Озвучивает текст: Silero v5_ru (основной), при сбое — Piper.
+    """Озвучивает текст: edge-tts → Silero v5_ru → Piper.
 
+    edge-tts получает исходный текст (числа и даты цифрами он читает сам);
+    Silero/Piper — нормализованный (числа словами). При allow_fallback=False
+    используется только выбранный движок (для голосовой лаборатории).
     Возвращает ``{"path", "voice", "engine", "fallbackUsed", "duration", "lines", "chars"}``.
     """
-    source = normalize_for_tts(text) if normalize else (text or "").strip()
-    lines = split_tts_lines(source)
-    if not lines:
+    raw_text = re.sub(r"\s+", " ", (text or "").strip())
+    if not raw_text:
         raise SpeechError("Пустой текст для озвучки")
 
     engine_name = (engine or default_engine()).lower()
@@ -528,64 +853,116 @@ def synthesize(
         out = Path(out_path).resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
 
+    want_edge = engine_name in ("auto", "edge")
+    want_silero = engine_name in ("auto", "edge", "silero")
+    want_piper = engine_name in ("auto", "edge", "silero", "piper")
+    # Если fallback запрещён, используется только выбранный движок (для голосовой лаборатории).
+    if not allow_fallback:
+        if engine_name in ("auto", "edge"):
+            want_silero = False
+            want_piper = False
+        elif engine_name == "silero":
+            want_piper = False
+
     errors: list[str] = []
     try:
-        if engine_name in ("auto", "silero"):
+        if want_edge:
+            rate = _edge_rate(edge_rate)
+            pitch = _edge_pitch(edge_pitch)
             try:
+                duration, used_voice, fb_voice = _synth_with_edge(
+                    text=raw_text,
+                    work_dir=run_dir,
+                    out_path=out,
+                    edge_voice=edge_voice,
+                    rate=rate,
+                    pitch=pitch,
+                    volume=_edge_volume(),
+                    timeout=timeout,
+                )
+                return {
+                    "path": str(out),
+                    "voice": f"edge:{used_voice}",
+                    "engine": "edge",
+                    "fallbackUsed": fb_voice,
+                    "duration": round(duration, 3),
+                    "lines": 1,
+                    "chars": len(raw_text),
+                    "rate": rate,
+                    "pitch": pitch,
+                }
+            except Exception as exc:  # noqa: BLE001 — edge-tts не должен ронять эфир
+                errors.append(f"edge: {exc}")
+                _log(f"edge-tts недоступен ({str(exc)[:200]})" + (", пробую Silero" if want_silero else ""))
+
+        fallback_text: str | None = None
+        if want_silero:
+            try:
+                fallback_text = normalize_for_tts(raw_text) if normalize else raw_text
+                lines = split_tts_lines(fallback_text, max_len=350)
+                if not lines:
+                    raise SpeechError("Пустой текст после нормализации")
                 speaker = _resolve_silero_voice(voice)
                 duration = _synth_with_silero(speaker=speaker, lines=lines, work_dir=run_dir, out_path=out)
                 return {
                     "path": str(out),
                     "voice": f"silero:{speaker}",
                     "engine": "silero",
-                    "fallbackUsed": False,
+                    "fallbackUsed": bool(errors),
                     "duration": round(duration, 3),
                     "lines": len(lines),
-                    "chars": len(source),
+                    "chars": len(fallback_text),
                 }
             except Exception as exc:  # noqa: BLE001 — Silero не должен ронять новости
                 errors.append(f"silero: {exc}")
-                _log(f"Silero недоступен ({str(exc)[:200]}), пробую Piper")
+                _log(f"Silero недоступен ({str(exc)[:200]})" + (", пробую Piper" if want_piper else ""))
 
-        exe, espeak_data = ensure_piper(piper_bin)
-        vdir = Path(voices_dir) if voices_dir is not None else config.voices_dir()
-        piper_voice = voice if voice in VALID_VOICES else PRIMARY_VOICE
-        piper_fallback = fallback if fallback in VALID_VOICES else FALLBACK_VOICE
-        candidates = [piper_voice]
-        if piper_fallback and piper_fallback != piper_voice:
-            candidates.append(piper_fallback)
-        used_voice = ""
-        duration = 0.0
-        for cand in candidates:
-            try:
-                duration = _synth_with_voice(
-                    voice=cand,
-                    lines=lines,
-                    exe=exe,
-                    espeak_data=espeak_data,
-                    voices_dir=vdir,
-                    work_dir=run_dir,
-                    out_path=out,
-                    length_scale=length_scale,
-                    timeout=timeout,
-                )
-                used_voice = cand
-                break
-            except Exception as exc:  # noqa: BLE001 — нужна попытка запасного голоса
-                errors.append(f"{cand}: {exc}")
-                if cand != candidates[-1]:
-                    _log(f"Голос {cand} недоступен ({str(exc)[:180]}), пробую {candidates[-1]}")
-        if not used_voice:
-            raise SpeechError("Не удалось озвучить текст: " + "; ".join(errors))
-        return {
-            "path": str(out),
-            "voice": used_voice,
-            "engine": "piper",
-            "fallbackUsed": bool(errors) or used_voice != piper_voice,
-            "duration": round(duration, 3),
-            "lines": len(lines),
-            "chars": len(source),
-        }
+        if want_piper:
+            if fallback_text is None:
+                fallback_text = normalize_for_tts(raw_text) if normalize else raw_text
+            lines = split_tts_lines(fallback_text)
+            if not lines:
+                raise SpeechError("Пустой текст после нормализации")
+            exe, espeak_data = ensure_piper(piper_bin)
+            vdir = Path(voices_dir) if voices_dir is not None else config.voices_dir()
+            piper_voice = voice if voice in VALID_VOICES else PRIMARY_VOICE
+            piper_fallback = fallback if fallback in VALID_VOICES else FALLBACK_VOICE
+            candidates = [piper_voice]
+            if piper_fallback and piper_fallback != piper_voice:
+                candidates.append(piper_fallback)
+            used_voice = ""
+            duration = 0.0
+            for cand in candidates:
+                try:
+                    duration = _synth_with_voice(
+                        voice=cand,
+                        lines=lines,
+                        exe=exe,
+                        espeak_data=espeak_data,
+                        voices_dir=vdir,
+                        work_dir=run_dir,
+                        out_path=out,
+                        length_scale=length_scale,
+                        timeout=timeout,
+                    )
+                    used_voice = cand
+                    break
+                except Exception as exc:  # noqa: BLE001 — нужна попытка запасного голоса
+                    errors.append(f"{cand}: {exc}")
+                    if cand != candidates[-1]:
+                        _log(f"Голос {cand} недоступен ({str(exc)[:180]}), пробую {candidates[-1]}")
+            if not used_voice:
+                raise SpeechError("Не удалось озвучить текст: " + "; ".join(errors))
+            return {
+                "path": str(out),
+                "voice": used_voice,
+                "engine": "piper",
+                "fallbackUsed": bool(errors) or used_voice != piper_voice,
+                "duration": round(duration, 3),
+                "lines": len(lines),
+                "chars": len(fallback_text),
+            }
+        raise SpeechError("Не удалось озвучить текст: " + ("; ".join(errors) or f"движок {engine_name} недоступен"))
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)
 
@@ -602,20 +979,26 @@ def synthesize_dialogue(
     length_scale: float = 0.95,
     timeout: float = 240.0,
     normalize: bool = True,
+    edge_voices: dict[str, str] | None = None,
+    edge_rate: str | None = None,
+    edge_pitch: str | None = None,
+    allow_fallback: bool = True,
 ) -> dict[str, Any]:
-    """Озвучивает диалог двух ведущих (A/B) или монолог; склеивает реплики с паузами."""
-    clean: list[tuple[str, str]] = []
+    """Озвучивает диалог двух ведущих (A/B) или монолог; склеивает реплики с паузами.
+
+    edge-tts получает исходные реплики (числа цифрами), Silero/Piper — нормализованные.
+    """
+    clean_raw: list[tuple[str, str]] = []
     for turn in turns or []:
         if not isinstance(turn, dict):
             continue
         role = str(turn.get("speaker") or turn.get("role") or "A").strip().upper()[:1]
         if role not in ("A", "B"):
             role = "A"
-        raw = str(turn.get("text") or "")
-        text = normalize_for_tts(raw) if normalize else raw.strip()
-        if text:
-            clean.append((role, text))
-    if not clean:
+        raw = re.sub(r"\s+", " ", str(turn.get("text") or "")).strip()
+        if raw:
+            clean_raw.append((role, raw))
+    if not clean_raw:
         raise SpeechError("Пустой диалог для озвучки")
 
     engine_name = (engine or default_engine()).lower()
@@ -631,13 +1014,77 @@ def synthesize_dialogue(
         out = Path(out_path).resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
 
-    total_chars = sum(len(t) for _, t in clean)
-    roles = sorted({r for r, _ in clean})
+    total_chars = sum(len(t) for _, t in clean_raw)
+    roles = sorted({r for r, _ in clean_raw})
+    want_edge = engine_name in ("auto", "edge")
+    want_silero = engine_name in ("auto", "edge", "silero")
+    want_piper = engine_name in ("auto", "edge", "silero", "piper")
+    if not allow_fallback:
+        if engine_name in ("auto", "edge"):
+            want_silero = False
+            want_piper = False
+        elif engine_name == "silero":
+            want_piper = False
+
     errors: list[str] = []
     try:
-        if engine_name in ("auto", "silero"):
+        if want_edge:
+            rate = _edge_rate(edge_rate)
+            pitch = _edge_pitch(edge_pitch)
             try:
-                speaker_map = {role: _resolve_silero_voice((voices or {}).get(role), role=role) for role in roles}
+                duration, used_map, fb_voice = _synth_with_edge_dialogue(
+                    clean=clean_raw,
+                    roles=roles,
+                    explicit_voices=edge_voices,
+                    work_dir=run_dir,
+                    out_path=out,
+                    rate=rate,
+                    pitch=pitch,
+                    volume=_edge_volume(),
+                    timeout=timeout,
+                )
+                used = "+".join(f"edge:{used_map[r]}" for r in roles if r in used_map)
+                return {
+                    "path": str(out),
+                    "voice": used[:120],
+                    "engine": "edge",
+                    "fallbackUsed": fb_voice,
+                    "duration": round(duration, 3),
+                    "lines": len(clean_raw),
+                    "turns": len(clean_raw),
+                    "chars": total_chars,
+                    "rate": rate,
+                    "pitch": pitch,
+                }
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"edge: {exc}")
+                _log(f"edge-tts (диалог) недоступен ({str(exc)[:200]})" + (", пробую Silero" if want_silero else ""))
+
+        fallback_clean: list[tuple[str, str]] | None = None
+
+        def _fallback_turns() -> list[tuple[str, str]]:
+            nonlocal fallback_clean
+            if fallback_clean is None:
+                fallback_clean = [
+                    (role, normalize_for_tts(raw) if normalize else raw)
+                    for role, raw in clean_raw
+                ]
+                fallback_clean = [(role, text) for role, text in fallback_clean if text]
+            return fallback_clean
+
+        if want_silero:
+            try:
+                clean = _fallback_turns()
+                if not clean:
+                    raise SpeechError("Пустой диалог после нормализации")
+                if len(roles) == 1:
+                    only = roles[0]
+                    speaker_map = {only: _resolve_silero_voice((voices or {}).get(only))}
+                else:
+                    speaker_map = {
+                        role: _resolve_silero_voice((voices or {}).get(role), role=role)
+                        for role in roles
+                    }
                 parts: list[Path] = []
                 for i, (role, text) in enumerate(clean):
                     part = run_dir / f"turn_{i:03d}.wav"
@@ -649,12 +1096,12 @@ def synthesize_dialogue(
                     )
                     parts.append(part)
                 duration = _concat_wavs(parts, out, gap_sec=0.30, lead_sec=0.14, tail_sec=0.45)
-                used = "+".join(f"silero:{speaker_map[r]}" for r in roles)
+                used = "+".join(f"silero:{speaker_map[r]}" for r in roles if r in speaker_map)
                 return {
                     "path": str(out),
-                    "voice": used[:40],
+                    "voice": used[:120],
                     "engine": "silero",
-                    "fallbackUsed": False,
+                    "fallbackUsed": bool(errors),
                     "duration": round(duration, 3),
                     "lines": len(clean),
                     "turns": len(clean),
@@ -662,40 +1109,46 @@ def synthesize_dialogue(
                 }
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"silero: {exc}")
-                _log(f"Silero (диалог) недоступен ({str(exc)[:200]}), пробую Piper")
+                _log(f"Silero (диалог) недоступен ({str(exc)[:200]})" + (", пробую Piper" if want_piper else ""))
 
-        exe, espeak_data = ensure_piper(piper_bin)
-        vdir = Path(voices_dir) if voices_dir is not None else config.voices_dir()
-        piper_map = {
-            "A": ((voices or {}).get("A") if (voices or {}).get("A") in VALID_VOICES else PIPER_DIALOGUE_VOICES["A"]),
-            "B": ((voices or {}).get("B") if (voices or {}).get("B") in VALID_VOICES else PIPER_DIALOGUE_VOICES["B"]),
-        }
-        parts = []
-        for i, (role, text) in enumerate(clean):
-            part = run_dir / f"turn_piper_{i:03d}.wav"
-            _synth_with_voice(
-                voice=piper_map[role],
-                lines=split_tts_lines(text),
-                exe=exe,
-                espeak_data=espeak_data,
-                voices_dir=vdir,
-                work_dir=run_dir,
-                out_path=part,
-                length_scale=length_scale,
-                timeout=timeout,
-            )
-            parts.append(part)
-        duration = _concat_wavs(parts, out, gap_sec=0.30, lead_sec=0.14, tail_sec=0.45)
-        used = "+".join(piper_map[r] for r in roles)
-        return {
-            "path": str(out),
-            "voice": used[:40],
-            "engine": "piper",
-            "fallbackUsed": bool(errors),
-            "duration": round(duration, 3),
-            "lines": len(clean),
-            "turns": len(clean),
-            "chars": total_chars,
-        }
+        if want_piper:
+            clean = _fallback_turns()
+            if not clean:
+                raise SpeechError("Пустой диалог после нормализации")
+            exe, espeak_data = ensure_piper(piper_bin)
+            vdir = Path(voices_dir) if voices_dir is not None else config.voices_dir()
+            piper_map = {
+                "A": ((voices or {}).get("A") if (voices or {}).get("A") in VALID_VOICES else PIPER_DIALOGUE_VOICES["A"]),
+                "B": ((voices or {}).get("B") if (voices or {}).get("B") in VALID_VOICES else PIPER_DIALOGUE_VOICES["B"]),
+            }
+            parts = []
+            for i, (role, text) in enumerate(clean):
+                part = run_dir / f"turn_piper_{i:03d}.wav"
+                _synth_with_voice(
+                    voice=piper_map[role],
+                    lines=split_tts_lines(text),
+                    exe=exe,
+                    espeak_data=espeak_data,
+                    voices_dir=vdir,
+                    work_dir=run_dir,
+                    out_path=part,
+                    length_scale=length_scale,
+                    timeout=timeout,
+                )
+                parts.append(part)
+            duration = _concat_wavs(parts, out, gap_sec=0.30, lead_sec=0.14, tail_sec=0.45)
+            used = "+".join(piper_map[r] for r in roles)
+            return {
+                "path": str(out),
+                "voice": used[:120],
+                "engine": "piper",
+                "fallbackUsed": bool(errors),
+                "duration": round(duration, 3),
+                "lines": len(clean),
+                "turns": len(clean),
+                "chars": total_chars,
+            }
+
+        raise SpeechError("Не удалось озвучить диалог: " + ("; ".join(errors) or f"движок {engine_name} недоступен"))
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)

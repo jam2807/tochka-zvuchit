@@ -5,8 +5,8 @@
 Пайплайн:
   RSS -> свежие материалы -> /api/pipeline/check (настройки и недавние разборы) ->
   выбор 2–4 источников -> тексты первых абзацев со страниц статей ->
-  LLM (GitHub Models / Gemini / OpenRouter) -> строгая проверка JSON и чисел ->
-  Silero TTS (диалог двух голосов или монолог) -> ffmpeg -> /api/pipeline/ingest ->
+  LLM (Workers AI / Gemini / OpenRouter) -> строгая проверка JSON и чисел ->
+  edge-tts (диалог двух голосов или монолог; резерв Silero → Piper) -> ffmpeg -> /api/pipeline/ingest ->
   /api/pipeline/rebuild. Без ручных подборок; при любой ошибке разбор пропускается,
   обычные новости и музыка продолжают работать.
 """
@@ -45,7 +45,8 @@ URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 MD_RE = re.compile(r"(\*\*|__|`|^#{1,6}\s|^\s*[-*•]\s)", re.MULTILINE)
 CYR_RE = re.compile(r"[А-Яа-яЁё]")
 LAT_RE = re.compile(r"[A-Za-z]")
-NUMBER_RE = re.compile(r"\d[\d\s\u00a0.,]*\d|\d")
+# Числа не склеиваются через запятую/пробел: «1962, 1965» — это два числа.
+NUMBER_RE = re.compile(r"\d+(?:[ \u00a0\u202f\u2009]\d{3})*(?:[.,]\d+)?")
 
 
 class AnalysisError(RuntimeError):
@@ -375,12 +376,9 @@ def build_capsule(
     work = Path(tempfile.mkdtemp(prefix=f"{cid}_", dir=str(work_root)))
     try:
         voice_wav = work / "voice.wav"
-        voices = {"A": config.env("TZ_SILERO_VOICE_A") or "aidar"}
-        if fmt == "dialogue":
-            voices["B"] = config.env("TZ_SILERO_VOICE_B") or "baya"
-        else:
-            voices = {"A": config.env("TZ_SILERO_VOICE") or "baya"}
-        synth = speech.synthesize_dialogue(script["turns"], voices=voices, out_path=voice_wav, work_dir=work)
+        # Голоса выбирает speech.py: edge-tts A/B (Dmitry + Ava; монолог — Dmitry),
+        # при недоступности edge — Silero/Piper. Переопределение через TZ_EDGE_VOICE*.
+        synth = speech.synthesize_dialogue(script["turns"], out_path=voice_wav, work_dir=work)
         m4a = work / "capsule.m4a"
         audio.build_capsule_audio(voice_wav, m4a, max_duration=118.0)
         qa = audio.qa_capsule(m4a)

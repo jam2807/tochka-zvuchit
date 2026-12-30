@@ -201,6 +201,12 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(analysis._canon_number("0"), "0")
         self.assertEqual(analysis._numbers_in("В 2026 году 10,1 млн и 7 процентов"), {"2026", "101", "7"})
 
+    def test_number_extraction_does_not_glue_lists(self):
+        # Регрессия: «1962, 1965» раньше превращались в одно число «19621965».
+        self.assertEqual(analysis._numbers_in("Речь шла о 1962, 1965 годах."), {"1962", "1965"})
+        self.assertEqual(analysis._numbers_in("Цены выросли на 5-10 процентов"), {"5", "10"})
+        self.assertEqual(analysis._numbers_in("Направят 10 000 рублей"), {"10000"})
+
     def test_generate_script_retries_once_then_succeeds(self):
         good = valid_script()
         calls = []

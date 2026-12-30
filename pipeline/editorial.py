@@ -647,14 +647,29 @@ def fetch_article_context(link: str, *, timeout: float = 20.0, max_chars: int = 
     return extract_context_from_html(page, max_chars=max_chars)
 
 
-def enrich_article_with_site(article: Article, *, cache: dict[str, str] | None = None) -> Article:
-    """Подменяет RSS-анонс полным лидом со страницы статьи, если он доступен."""
-    if cache is not None and article.guid in cache:
-        lead = cache[article.guid]
-    else:
-        lead = fetch_article_lead(article.link)
-        if cache is not None:
-            cache[article.guid] = lead
+def fetch_article_material(
+    link: str,
+    *,
+    timeout: float = 20.0,
+    max_chars: int = 1800,
+) -> tuple[str, str]:
+    """За одну загрузку страницы возвращает (полный лид, контекст статьи).
+
+    Контекст нужен LLM-переписыванию новостей; при отсутствии абзацев берётся лид.
+    При недоступной странице возвращается ("", "").
+    """
+    page = _load_article_page(link, timeout=timeout)
+    if not page:
+        return "", ""
+    lead = extract_lead_from_html(page)
+    if not lead:
+        return "", ""
+    context = extract_context_from_html(page, max_chars=max_chars) or lead
+    return lead, context
+
+
+def enrich_article_with_lead(article: Article, lead: str) -> Article:
+    """Подменяет RSS-анонс полным лидом со страницы, если он полнее и корректнее."""
     if not lead:
         return article
     site_sentences = complete_sentences(lead)
@@ -676,6 +691,17 @@ def enrich_article_with_site(article: Article, *, cache: dict[str, str] | None =
         source=article.source + "+site",
         sentences=site_sentences,
     )
+
+
+def enrich_article_with_site(article: Article, *, cache: dict[str, str] | None = None) -> Article:
+    """Подменяет RSS-анонс полным лидом со страницы статьи, если он доступен."""
+    if cache is not None and article.guid in cache:
+        lead = cache[article.guid]
+    else:
+        lead = fetch_article_lead(article.link)
+        if cache is not None:
+            cache[article.guid] = lead
+    return enrich_article_with_lead(article, lead)
 
 
 def _clip_words(text: str, limit: int) -> str:

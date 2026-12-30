@@ -33,7 +33,7 @@ concurrency:
 
 jobs:
   analysis:
-    name: Разбор → LLM → Silero → Worker
+    name: Разбор → LLM → edge-tts → Worker
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:

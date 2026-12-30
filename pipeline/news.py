@@ -1,11 +1,12 @@
 """Конвейер новостей «Точка Звучит».
 
-Запуск: python -m pipeline.news [--dry-run] [--force] [--cap 6]
+Запуск: python -m pipeline.news [--dry-run] [--force] [--cap 6] [--no-llm]
 
 Один запуск с новыми подходящими материалами:
 RSS -> белый список рубрик -> стоп-слова -> /api/pipeline/check ->
-полные лиды со страниц статей -> короткие и расширенные главные темы + дайджесты ->
-Silero TTS (Piper fallback) -> ffmpeg -> /api/pipeline/ingest -> /api/pipeline/rebuild.
+полные лиды и контекст со страниц статей -> LLM-переписывание (главная тема —
+диалог двух ведущих, дайджест — один ведущий; проверка фактов и откат) ->
+edge-tts (резерв Silero → Piper) -> ffmpeg -> /api/pipeline/ingest -> /api/pipeline/rebuild.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import traceback
 from collections import Counter
 from pathlib import Path
 
-from . import api, audio, capsules, config, editorial, speech
+from . import api, audio, capsules, config, editorial, llm, newstext, speech
 
 
 def _configure_stdio() -> None:
@@ -99,15 +100,19 @@ def _print_results(eligible: list[editorial.Article], rejected: list[dict], plan
         _log(f"  … ещё {len(eligible) - 12}")
     main = plan.get("main")
     if main:
-        text = capsules.build_main_text(main)
-        _log(f"Главная тема: [{main.rubric_label}] {main.title} ({len(text)} знаков)")
+        turns = newstext.fallback_main_turns(title=main.title, lead=main.lead)
+        turns = list(turns) + [{"speaker": "A", "text": capsules.PORTAL_OUTRO}]
+        text = newstext.main_transcript(turns)
+        _log(f"Главная тема (черновик без LLM): [{main.rubric_label}] {main.title} ({len(text)} знаков)")
         _log(f"  текст: {_preview(text)}")
     else:
         _log("Главная тема: нет нового подходящего материала")
     digest = plan.get("digest") or []
     if digest:
-        text = capsules.build_digest_text(digest)
-        _log(f"Дайджест ({len(digest)} тем, {len(text)} знаков):")
+        items = newstext.fallback_digest_items([{"title": a.title, "lead": a.lead, "context": a.lead} for a in digest])
+        text = newstext.build_digest_text(items, key="|".join(a.guid for a in digest))
+        _log(f"Дайджест (черновик без LLM; {len(digest)} тем, {len(text)} знаков):")
+        _log(f"  текст: {_preview(text)}")
         for art in digest:
             _log(f"  • [{art.rubric_label}] {art.title}")
     else:
@@ -130,12 +135,13 @@ def _build_capsule(
     work = Path(tempfile.mkdtemp(prefix=f"{cid}_", dir=str(work_root)))
     try:
         voice_wav = work / "voice.wav"
-        synth = speech.synthesize(
-            text,
-            out_path=voice_wav,
-            work_dir=work,
-            normalize=False,
-        )
+        turns = job.get("turns")
+        if turns:
+            # Главная тема — диалог двух ведущих (реплики + финальная концовка).
+            synth = speech.synthesize_dialogue(turns, out_path=voice_wav, work_dir=work)
+        else:
+            # Дайджест — один ведущий, весь текст одним вызовом (edge-tts читает абзац целиком).
+            synth = speech.synthesize(text, out_path=voice_wav, work_dir=work)
         m4a = work / "capsule.m4a"
         audio.build_capsule_audio(voice_wav, m4a)
         qa = audio.qa_capsule(m4a)
@@ -158,7 +164,9 @@ def _build_capsule(
             "bytes": len(raw),
             "chars": len(text),
             "voice": synth["voice"],
+            "engine": synth.get("engine"),
             "fallbackVoice": bool(synth.get("fallbackUsed")),
+            "rewriteMode": job.get("rewriteMode"),
             "link": meta.get("link"),
         }
     finally:
@@ -213,7 +221,7 @@ def run(args: argparse.Namespace) -> int:
         _log("Новых подходящих материалов нет — капсулы не собираем (старые продолжает крутить эфир).")
         return 0
 
-    # 1. Отбираем темы до похода на сайт: короткие/расширенные главные и варианты дайджеста.
+    # 1. Отбираем темы до похода на сайт: главные темы (диалоги) и варианты дайджеста.
     new_articles = sorted(
         (a for a in eligible if a.guid in plan_guids),
         key=lambda a: (a.published_at,),
@@ -225,60 +233,91 @@ def run(args: argparse.Namespace) -> int:
         size=3,
         max_variants=max(0, int(args.digests)),
     )
-    _log(
-        f"Новых материалов: {len(new_articles)}; план: коротких тем до {args.mains}, "
-        f"расширенных до {args.extended}, дайджестов {len(digest_variants)}"
+    use_llm = (
+        not bool(getattr(args, "no_llm", False))
+        and config.env("TZ_NEWS_LLM", "1").strip().lower() not in ("0", "false", "off", "no")
     )
+    cfg = llm.completion_config("news")
+    _log(
+        f"Новых материалов: {len(new_articles)}; план: главных тем (диалог) до {args.mains}, "
+        f"дайджестов {len(digest_variants)}; "
+        + (f"LLM: {cfg['provider']}/{cfg['model']}" if use_llm else "LLM выключен — детерминированный откат")
+    )
+    rewriter = newstext.NewsRewriter(use_llm=use_llm)
 
-    # 2. Полный лид со страницы статьи: первое предложение для короткой темы/дайджеста,
-    #    2–3 предложения для расширенной темы. При ошибке — откат на RSS-анонс.
-    site_cache: dict[str, str] = {}
+    # 2. Полный лид и контекст статьи за одну загрузку страницы. При ошибке — RSS-анонс.
+    materials: dict[str, tuple[str, str]] = {}
     enriched: dict[str, editorial.Article] = {}
 
     def prepare(art: editorial.Article) -> editorial.Article:
         if art.guid in enriched:
             return enriched[art.guid]
-        had_site = art.guid not in site_cache
-        updated = editorial.enrich_article_with_site(art, cache=site_cache)
-        if had_site and not site_cache.get(art.guid):
+        if art.guid in materials:
+            lead, context = materials[art.guid]
+        else:
+            try:
+                lead, context = editorial.fetch_article_material(art.link, max_chars=1800)
+            except Exception as exc:  # noqa: BLE001 — страница недоступна, остаётся RSS
+                lead, context = "", ""
+                _log(f"  страница недоступна ({type(exc).__name__}), беру RSS-анонс: {art.title[:70]}")
+            materials[art.guid] = (lead, context)
+        updated = editorial.enrich_article_with_lead(art, lead)
+        if not lead:
             _log(f"  страница недоступна, беру RSS-анонс: {art.title[:70]}")
         elif updated.source.endswith("+site"):
-            _log(f"  полный лид со страницы: {art.title[:70]} ({len(updated.lead)} знаков)")
+            _log(f"  полный лид со страницы: {art.title[:70]} ({len(updated.lead)} знаков, контекст {len(context)} знаков)")
         enriched[art.guid] = updated
         time.sleep(0.15)
         return updated
 
+    def material_context(art: editorial.Article) -> str:
+        lead, context = materials.get(art.guid, ("", ""))
+        return context or lead or art.lead
+
     jobs: list[dict] = []
     for art in new_articles[: max(0, int(args.mains))]:
         full = prepare(art)
+        turns, rewrite_mode = rewriter.main_turns(
+            title=full.title,
+            lead=full.lead,
+            context=material_context(full),
+        )
+        # Концовка всегда добавляется детерминированно отдельной репликой; голос
+        # чередуется с последней репликой диалога, чтобы не было двух реплик подряд.
+        outro_speaker = "B" if turns and turns[-1].get("speaker") == "A" else "A"
+        turns = list(turns) + [{"speaker": outro_speaker, "text": capsules.PORTAL_OUTRO}]
+        meta = capsules.main_capsule_meta(full)
+        clean = newstext.clean_title(full.title).rstrip(". ")
+        if clean:
+            meta["title"] = capsules.clip_text(clean, 230)
         jobs.append(
             {
                 "kind": "main",
                 "key": full.guid,
-                "meta": capsules.main_capsule_meta(full),
-                "text": capsules.build_main_text(full, extended=False),
+                "meta": meta,
+                "text": newstext.main_transcript(turns),
+                "turns": turns,
+                "rewriteMode": rewrite_mode,
             }
         )
-    for art in new_articles[: max(0, int(args.extended))]:
-        full = prepare(art)
-        ext_text = capsules.build_extended_text(full)
-        if ext_text:
-            jobs.append(
-                {
-                    "kind": "main",
-                    "key": full.guid + "|extended",
-                    "meta": capsules.main_capsule_meta(full),
-                    "text": ext_text,
-                }
-            )
     for items in digest_variants:
         full_items = [prepare(a) for a in items]
+        digest_sources = [
+            {"title": a.title, "lead": a.lead, "context": material_context(a)}
+            for a in full_items
+        ]
+        texts, rewrite_mode = rewriter.digest_items(digest_sources)
+        key = "|".join(a.guid for a in full_items)
+        meta = capsules.digest_capsule_meta(full_items)
+        first_clean = newstext.clean_title(full_items[0].title).rstrip(". ")
+        meta["title"] = capsules.clip_text("Дайджест: " + (first_clean or full_items[0].title), 230)
         jobs.append(
             {
                 "kind": "digest",
-                "key": "|".join(a.guid for a in full_items),
-                "meta": capsules.digest_capsule_meta(full_items),
-                "text": capsules.build_digest_text(full_items),
+                "key": key,
+                "meta": meta,
+                "text": newstext.build_digest_text(texts, key=key),
+                "rewriteMode": rewrite_mode,
             }
         )
     if args.cap and len(jobs) > int(args.cap):
@@ -288,7 +327,8 @@ def run(args: argparse.Namespace) -> int:
         return 0
     plan = {"digest_skip_reason": None if digest_variants else "no_new_digest_sets"}
     for j in jobs:
-        _log(f"  капсула {j['kind']}: {j['meta']['title'][:90]} ({len(j['text'])} знаков)")
+        _log(f"  капсула {j['kind']} ({j.get('rewriteMode')}): {j['meta']['title'][:90]} ({len(j['text'])} знаков)")
+        _log(f"    {_preview(j['text'], 260)}")
 
     work_root = config.cache_dir() / "work"
     work_root.mkdir(parents=True, exist_ok=True)
@@ -300,8 +340,9 @@ def run(args: argparse.Namespace) -> int:
             item = _build_capsule(job=job, now=now, work_root=work_root)
             built.append(item)
             _log(
-                f"  готово: id={item['id']}, голос={item['voice']}, "
-                f"длительность={item['duration']:.1f} с, размер={item['bytes']} байт, знаков={item['chars']}"
+                f"  готово: id={item['id']}, движок={item.get('engine')}, голос={item['voice']}, "
+                f"переписывание={item.get('rewriteMode')}, длительность={item['duration']:.1f} с, "
+                f"размер={item['bytes']} байт, знаков={item['chars']}"
             )
         except Exception as exc:
             reason = f"{job['kind']}: {type(exc).__name__}: {str(exc)[:300]}"
@@ -341,10 +382,13 @@ def run(args: argparse.Namespace) -> int:
                 "duration": item["duration"],
                 "bytes": item["bytes"],
                 "voice": item["voice"],
+                "engine": item.get("engine"),
                 "fallbackVoice": item["fallbackVoice"],
+                "rewriteMode": item.get("rewriteMode"),
             }
             for item in built
         ],
+        "rewrite": dict(rewriter.stats),
         "failed": failed,
         "digestSkipReason": plan.get("digest_skip_reason"),
         "rebuild": {
@@ -354,6 +398,8 @@ def run(args: argparse.Namespace) -> int:
         },
     }
     msg = "Новости: в эфир добавлено " + ", ".join(f"{item['kind']} «{item['title'][:70]}» ({item['duration']:.0f} с)" for item in built)
+    if rewriter.stats.get("fallback"):
+        msg += f"; откатов LLM: {rewriter.stats['fallback']}"
     if failed:
         msg += f"; ошибок: {len(failed)}"
     api.report(msg[:400], source="news", level="warn" if failed else "info", data=summary)
@@ -366,9 +412,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="только показать редакционный отбор, без API и озвучки")
     p.add_argument("--force", action="store_true", help="собрать капсулы из свежих материалов без проверки новых guid")
     p.add_argument("--cap", type=int, default=6, help="максимум капсул за запуск (по умолчанию 6)")
-    p.add_argument("--mains", type=int, default=2, help="сколько коротких главных тем собрать (по умолчанию 2)")
-    p.add_argument("--extended", type=int, default=1, help="сколько расширенных главных тем собрать (по умолчанию 1)")
+    p.add_argument("--mains", type=int, default=2, help="сколько главных тем (диалог двух ведущих) собрать (по умолчанию 2)")
+    p.add_argument("--extended", type=int, default=0, help="устарело: расширенный монолог заменён диалогом главной темы")
     p.add_argument("--digests", type=int, default=2, help="сколько вариантов дайджеста собрать (по умолчанию 2)")
+    p.add_argument("--no-llm", action="store_true", help="не вызывать LLM: детерминированный откат текстов (для отладки)")
     p.add_argument("--hours", type=float, default=36.0, help="максимальный возраст материала в часах (по умолчанию 36)")
     p.add_argument("--rss-url", default=None, help="переопределить URL RSS (для отладки)")
     return p

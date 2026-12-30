@@ -25,7 +25,8 @@ export async function dispatchWorkflow(env, workflow, inputs = {}, fetchImpl = f
   const cleanInputs = {};
   for (const [k, v] of Object.entries(inputs || {})) {
     if (!/^[A-Za-z0-9_]+$/.test(k)) continue;
-    cleanInputs[k] = String(v ?? '').slice(0, 200);
+    // Текст голосовой пробы передаётся JSON-строкой (до ~600 знаков), поэтому лимит выше.
+    cleanInputs[k] = String(v ?? '').slice(0, 4000);
   }
   const url = `https://api.github.com/repos/${repo}/actions/workflows/${encodeURIComponent(workflow)}/dispatches`;
   try {

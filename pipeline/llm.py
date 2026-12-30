@@ -25,6 +25,12 @@ DEFAULT_MODELS = {
     "openrouter": "deepseek/deepseek-chat-v3-0324:free",
 }
 
+# Для коротких радийных текстов новостей Llama 3.3 70B fast склонна отвечать
+# слишком коротко; Llama 4 Scout соблюдает объём, JSON и чередование реплик.
+DEFAULT_NEWS_MODELS = {
+    "cloudflare": "@cf/meta/llama-4-scout-17b-16e-instruct",
+}
+
 PROVIDER_ALIASES = {
     "workers_ai": "cloudflare",
     "workers-ai": "cloudflare",
@@ -41,9 +47,19 @@ def provider_name() -> str:
     return value if value in DEFAULT_MODELS else "cloudflare"
 
 
-def model_name(provider: str | None = None) -> str:
+def model_name(provider: str | None = None, purpose: str = "default") -> str:
+    """Модель провайдера. purpose="news" — отдельная модель для переписывания новостей."""
     prov = provider or provider_name()
-    return config.env("LLM_MODEL") or config.env(f"LLM_MODEL_{prov.upper()}") or DEFAULT_MODELS[prov]
+    if purpose == "news":
+        explicit_news = config.env("NEWS_LLM_MODEL") or config.env("LLM_MODEL_NEWS")
+        if explicit_news:
+            return explicit_news
+    common = config.env("LLM_MODEL") or config.env(f"LLM_MODEL_{prov.upper()}")
+    if common:
+        return common
+    if purpose == "news" and prov in DEFAULT_NEWS_MODELS:
+        return DEFAULT_NEWS_MODELS[prov]
+    return DEFAULT_MODELS[prov]
 
 
 def _post_json(url: str, payload: dict[str, Any], headers: dict[str, str], *, timeout: float = 120.0, attempts: int = 2) -> dict[str, Any]:
@@ -62,12 +78,12 @@ def _post_json(url: str, payload: dict[str, Any], headers: dict[str, str], *, ti
     return parsed
 
 
-def _cloudflare_completion(system: str, user: str) -> str:
+def _cloudflare_completion(system: str, user: str, model: str | None = None) -> str:
     """Workers AI через Worker binding: бесплатно, без новых ключей (нужен PIPELINE_TOKEN)."""
     if not config.pipeline_token():
         raise LlmError("Workers AI: не задан PIPELINE_TOKEN для вызова /api/pipeline/llm")
     try:
-        data = api.worker_llm(system, user, model_name("cloudflare"))
+        data = api.worker_llm(system, user, model or model_name("cloudflare"))
     except api.ApiError as exc:
         raise LlmError(f"cloudflare: {str(exc)[:260]}") from None
     content = data.get("content") if isinstance(data, dict) else None
@@ -76,14 +92,14 @@ def _cloudflare_completion(system: str, user: str) -> str:
     return content
 
 
-def _github_completion(system: str, user: str) -> str:
+def _github_completion(system: str, user: str, model: str | None = None) -> str:
     token = config.env("GITHUB_TOKEN")
     if not token:
         raise LlmError("GitHub Models: не задан GITHUB_TOKEN (в Actions нужен permissions: models: read)")
     provider = "github"
     url = "https://models.github.ai/inference/chat/completions"
     payload = {
-        "model": model_name(provider),
+        "model": model or model_name(provider),
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
@@ -101,12 +117,12 @@ def _github_completion(system: str, user: str) -> str:
     return content
 
 
-def _gemini_completion(system: str, user: str) -> str:
+def _gemini_completion(system: str, user: str, model: str | None = None) -> str:
     key = config.env("GEMINI_API_KEY")
     if not key:
         raise LlmError("Gemini: не задан GEMINI_API_KEY")
     provider = "gemini"
-    model = model_name(provider)
+    model = model or model_name(provider)
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     payload = {
         "systemInstruction": {"parts": [{"text": system}]},
@@ -128,14 +144,14 @@ def _gemini_completion(system: str, user: str) -> str:
     return content
 
 
-def _openrouter_completion(system: str, user: str) -> str:
+def _openrouter_completion(system: str, user: str, model: str | None = None) -> str:
     key = config.env("OPENROUTER_API_KEY")
     if not key:
         raise LlmError("OpenRouter: не задан OPENROUTER_API_KEY")
     provider = "openrouter"
     url = "https://openrouter.ai/api/v1/chat/completions"
     payload = {
-        "model": model_name(provider),
+        "model": model or model_name(provider),
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
@@ -159,19 +175,20 @@ def _openrouter_completion(system: str, user: str) -> str:
     return content
 
 
-def complete(system: str, user: str) -> str:
+def complete(system: str, user: str, *, purpose: str = "default") -> str:
     """Возвращает сырой текстовый ответ выбранного провайдера."""
     provider = provider_name()
+    model = model_name(provider, purpose)
     if provider == "cloudflare":
-        return _cloudflare_completion(system, user)
+        return _cloudflare_completion(system, user, model)
     if provider == "gemini":
-        return _gemini_completion(system, user)
+        return _gemini_completion(system, user, model)
     if provider == "openrouter":
-        return _openrouter_completion(system, user)
-    return _github_completion(system, user)
+        return _openrouter_completion(system, user, model)
+    return _github_completion(system, user, model)
 
 
-def completion_config() -> dict[str, Any]:
+def completion_config(purpose: str = "default") -> dict[str, Any]:
     provider = provider_name()
     env_name = {
         "cloudflare": "PIPELINE_TOKEN",
@@ -180,4 +197,4 @@ def completion_config() -> dict[str, Any]:
         "openrouter": "OPENROUTER_API_KEY",
     }[provider]
     key_present = bool(config.env(env_name))
-    return {"provider": provider, "model": model_name(provider), "keyPresent": key_present}
+    return {"provider": provider, "model": model_name(provider, purpose), "keyPresent": key_present}

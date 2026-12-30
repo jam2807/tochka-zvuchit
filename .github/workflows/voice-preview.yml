@@ -1,0 +1,105 @@
+name: Voice preview (голосовая лаборатория)
+
+on:
+  workflow_dispatch:
+    inputs:
+      preview_id:
+        description: "ID пробы из админки (pv_...)"
+        required: true
+        type: string
+      mode:
+        description: "Режим: single или dialogue"
+        required: true
+        default: "single"
+        type: string
+      payload:
+        description: "JSON с текстом пробы: {text} или {turns:[{speaker,text}]}"
+        required: true
+        type: string
+      voice_a:
+        description: "Голос ведущего A (edge-tts)"
+        required: false
+        default: "ru-RU-DmitryNeural"
+        type: string
+      voice_b:
+        description: "Голос ведущей B (edge-tts)"
+        required: false
+        default: "en-US-AvaMultilingualNeural"
+        type: string
+      rate:
+        description: "Темп, например -4%"
+        required: false
+        default: "-4%"
+        type: string
+      pitch:
+        description: "Тон, например -3Hz"
+        required: false
+        default: "-3Hz"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: voice-preview-${{ inputs.preview_id }}
+  cancel-in-progress: false
+
+jobs:
+  preview:
+    name: edge-tts → проба → Worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONIOENCODING: utf-8
+      PIPELINE_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+      WORKER_URL: ${{ vars.WORKER_URL }}
+      PREVIEW_ID: ${{ inputs.preview_id }}
+      MODE: ${{ inputs.mode }}
+      PAYLOAD: ${{ inputs.payload }}
+      VOICE_A: ${{ inputs.voice_a }}
+      VOICE_B: ${{ inputs.voice_b }}
+      RATE: ${{ inputs.rate }}
+      PITCH: ${{ inputs.pitch }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check required configuration
+        shell: bash
+        run: |
+          missing=0
+          if [ -z "${PIPELINE_TOKEN:-}" ]; then
+            echo "::error::Не задан secret PIPELINE_TOKEN"
+            missing=1
+          fi
+          if [ -z "${WORKER_URL:-}" ]; then
+            echo "::error::Не задана variable WORKER_URL"
+            missing=1
+          fi
+          exit $missing
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pipeline/requirements-news.txt
+
+      - name: Ensure ffmpeg
+        shell: bash
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | head -n 1
+
+      - name: Install preview dependencies
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "edge-tts>=7.4.3,<8" "certifi>=2024.2.2"
+
+      - name: Synthesize preview
+        shell: bash
+        run: python -X utf8 -m pipeline.voice_preview

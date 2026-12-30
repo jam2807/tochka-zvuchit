@@ -17,17 +17,18 @@
 tochka.by/articles/rss/  +  страницы статей
         │  каждые 10 минут (GitHub Actions: news.yml)
         ▼
-белый список рубрик → стоп-слова → дедупликация → полный лид со страницы статьи
+белый список рубрик → стоп-слова → дедупликация → полный лид и контекст со страницы статьи
         │
         ▼
-заголовок + первое предложение + «Подробнее — на портале Точка.бай.»
-        │  Silero TTS v5_ru (Piper — резерв) → ffmpeg: голос + тихая подложка → AAC 64k моно
+LLM-переписывание: главная тема — диалог двух ведущих, дайджест — один ведущий;
+проверка чисел/имён/латиницы; при сбое — детерминированный откат
+        │  edge-tts (резерв Silero v5_ru → Piper) → ffmpeg: голос + тихая подложка → AAC 96k моно
         ▼
 POST /api/pipeline/ingest → KV (аудио) + D1 (метаданные, seen)
 
 GitHub Actions: analysis.yml (каждые 30 минут, cooldown 25/35 минут)
         │  свежие статьи → LLM (Workers AI / Gemini / OpenRouter) → строгая проверка →
-        │  Silero TTS: два голоса для диалога или один для монолога → ffmpeg
+        │  edge-tts: два голоса для диалога или один для монолога (резерв Silero → Piper) → ffmpeg
         ▼
 POST /api/pipeline/ingest (kind=analysis) → KV + D1
 
@@ -48,8 +49,8 @@ Worker (`worker/`) хранит состояние в D1, аудио капсу�
 
 | Минуты | Что звучит по умолчанию |
 |---|---|
-| `:00`, `:30` | дайджест: 3 материала, у каждого заголовок + первое предложение, одна концовка |
-| `:10`, `:20`, `:50` | главная тема: короткая (заголовок + первое предложение) или расширенная (2–3 предложения лида) |
+| `:00`, `:30` | дайджест: 3 материала, один ведущий, по короткому сообщению на тему со связками и одной концовкой |
+| `:10`, `:20`, `:50` | главная тема: диалог двух ведущих A/B (4–6 реплик, 40–85 слов) с одной концовкой |
 | `:40` | «Разбор» (ИИ): диалог двух ведущих; если разбора нет или он не прошёл проверку — обычная главная тема |
 
 Настройки «Разбора» меняются в пульте редакции (`POST /api/admin/analysis`):
@@ -60,11 +61,11 @@ Worker (`worker/`) хранит состояние в D1, аудио капсу�
 
 ### Тексты новостей и «Разбор»
 
-- Новости: только заголовок + первое предложение лида + `Подробнее — на портале Точка.бай.`. Никаких вступлений, рубрик и анонсов.
-- Лид берётся с страницы статьи `tochka.by` (первый содержательный абзац, до 2–3 предложений); если страница недоступна — из RSS. `robots.txt` портала разрешает чтение статей.
-- Расширенная главная тема использует 2–3 предложения лида; дайджест — по одному первому предложению на материал. Без LLM.
-- «Разбор»: 2–4 свежие статьи, тексты первых абзацев со страниц. LLM получает только эти источники и обязан писать по-русски, без внешних фактов, приветствий, URL и markdown. Ответ — строгий JSON: заголовок, реплики A/B, номера использованных источников. Валидатор проверяет объём, роли, русский язык, запрещённые вступления, формат и **все числа** (каждое число сценария должно встречаться в источниках). При ошибке — одна повторная попытка, затем разбор пропускается. Пометка «подготовлен с помощью ИИ» есть в плеере, админке и на странице «Музыка и лицензии».
-- LLM-провайдер: по умолчанию **Cloudflare Workers AI** через binding `AI` в Worker (`LLM_PROVIDER=cloudflare`, модель `@cf/meta/llama-3.3-70b-instruct-fp8-fast`) — бесплатные 10 000 Neurons/день, без новых аккаунтов и ключей. GitHub Models был проверен, но закрыт 30.07.2026 (эндпоинт отвечает заглушкой «OK»), поэтому остаётся только как совместимый провайдер. Замена: `LLM_PROVIDER=gemini|openrouter` + `LLM_MODEL` + секреты `GEMINI_API_KEY` / `OPENROUTER_API_KEY`.
+- Новости переписывает LLM (`pipeline/newstext.py`) по заголовку, полному лиду и тексту статьи: главная тема — живой диалог ведущего A и соведущей B (4–6 чередующихся реплик, 40–85 слов, 45–75 в промпте), дайджест — один ведущий, по одному сообщению на материал (10–36 слов). Связки и финальная концовка `Подробнее — на портале Точка.бай.` добавляются детерминированно; в диалоге концовка — отдельная реплика ведущего A.
+- Лид и контекст берутся со страницы статьи `tochka.by` за одну загрузку (контекст до 1800 знаков); если страница недоступна — из RSS. `robots.txt` портала разрешает чтение статей.
+- Валидатор новостного текста проверяет JSON, чередование A/B, объём, русский язык без латиницы, запрещённые приветствия/анонсы/«Подробнее»/ссылки на издания, **все числа** и имена собственные по источнику. Две попытки; при отказе или недоступности LLM — детерминированный откат: очистка заголовка от кликбейт-хвостов и «пишет The Cut», диалог из очищенных предложений лида, дайджест со связками. При `LLM_PROVIDER=cloudflare` используется тот же Worker-прокси `/api/pipeline/llm`; флаг `--no-llm` или `TZ_NEWS_LLM=0` отключает LLM для отладки.
+- «Разбор»: 2–4 свежие статьи, тексты первых абзацев со страниц. LLM получает только эти источники и обязан писать по-русски, без внешних фактов, приветствий, URL и markdown. Ответ — строгий JSON: заголовок, реплики A/B, номера использованных источников. Валидатор проверяет объём, роли, русский язык, запрещённые вступления, формат и **все числа** (каждое число сценария должно встречаться в источниках; соседние числа вроде «1962, 1965» больше не склеиваются). При ошибке — одна повторная попытка, затем разбор пропускается. Пометка «подготовлен с помощью ИИ» есть в плеере, админке и на странице «Музыка и лицензии».
+- LLM-провайдер: по умолчанию **Cloudflare Workers AI** через binding `AI` в Worker (`LLM_PROVIDER=cloudflare`) — бесплатные 10 000 Neurons/день, без новых аккаунтов и ключей. Для новостей по умолчанию используется `@cf/meta/llama-4-scout-17b-16e-instruct` (лучше держит объём и JSON; переопределяется `NEWS_LLM_MODEL`), для «Разбора» — `@cf/meta/llama-3.3-70b-instruct-fp8-fast`. GitHub Models был проверен, но закрыт 30.07.2026 (эндпоинт отвечает заглушкой «OK»), поэтому остаётся только как совместимый провайдер. Замена: `LLM_PROVIDER=gemini|openrouter` + `LLM_MODEL` (или `NEWS_LLM_MODEL`) + секреты `GEMINI_API_KEY` / `OPENROUTER_API_KEY`.
 
 ### Редакционная политика
 
@@ -83,10 +84,11 @@ Worker (`worker/`) хранит состояние в D1, аудио капсу�
 
 ### Голос
 
-- Основной движок — **Silero TTS v5_ru** (лицензия CC BY-NC 4.0, используется с разрешения проекта; в эфире некоммерческое радио). Модель `v5_ru.pt` кэшируется в `.pipeline-cache/silero`.
-- Голоса Silero: новости — `baya` (настраивается `TZ_SILERO_VOICE`), диалог «Разбора» — `aidar` (A) и `baya` (B), монолог — `baya`. Переопределяются `TZ_SILERO_VOICE_A`, `TZ_SILERO_VOICE_B`, `TZ_TTS_ENGINE=piper` (принудительно Piper).
-- Piper — технический fallback при любом сбое Silero; голоса `dmitri` (CC0) и `denis` (CC0). `ruslan` (NC-SA) и `irina` (неизвестная лицензия) не используются.
-- Обработка: per-line синтез с паузами, лёгкий эквалайзер/компрессор, тихая музыкальная подложка, AAC 64k моно.
+- Основной движок — **edge-tts** (нейроголоса Microsoft, бесплатный неофициальный доступ без ключей). Голоса: A — `ru-RU-DmitryNeural` (низкий мягкий мужской), B — `en-US-AvaMultilingualNeural` (мягкий женский мультиязычный); дайджест и монолог — Дмитрий. Темп по умолчанию `-4%`, тон `-3Hz`. Резервные голоса: `en-US-AndrewMultilingualNeural` для A и `ru-RU-SvetlanaNeural` для B. Переопределение: `TZ_EDGE_VOICE` (один голос), `TZ_EDGE_VOICE_A` / `TZ_EDGE_VOICE_B`, `TZ_EDGE_VOICE_FALLBACK`, `TZ_EDGE_RATE`, `TZ_EDGE_PITCH`.
+- edge-tts — неофициальный сервис: при обрыве связи реплика повторяется до 3 раз с паузами, затем используется резервный голос; при полном отказе edge-tts автоматически включается локальный **Silero TTS v5_ru** (CC BY-NC 4.0, модель `v5_ru.pt` в `.pipeline-cache/silero`), затем **Piper** (`dmitri`/`denis`, CC0). Доступность edge-tts из GitHub Actions проверяется голосовой лабораторией и пробным запуском; если CI стабильно его блокирует — планируется перевод основного движка на Supertonic 3.
+- Голоса Silero (резерв): новости — `baya` (`TZ_SILERO_VOICE`), диалог — `aidar` (A) и `baya` (B), монолог — `baya`; переопределяются `TZ_SILERO_VOICE_A/B`. `TZ_TTS_ENGINE=edge|silero|piper|auto` (по умолчанию `auto` = edge → Silero → Piper).
+- Обработка: edge-tts получает исходный текст с цифрами (числа и даты он читает сам), целыми репликами/абзацами; для диалога — отдельный вызов на реплику, паузы 0,40 с. Резервные Silero/Piper получают нормализованный текст (числа словами). В капсуле: лёгкий фильтр низа без компрессора, музыкальная подложка `0.07` с плавным входом/выходом, AAC 96k моно, −16 LUFS.
+- **Голосовая лаборатория** в админке: проба текста (одна фраза или диалог A/B) выбранными голосами, темпом и тоном через отдельный workflow `voice-preview.yml` (`pipeline/voice_preview.py`, только edge-tts, без Silero/Piper). Результат хранится в KV 1 час и отдаётся как `/api/audio/preview/pv_….m4a`; проба идёт без музыкальной подложки, но с той же обработкой и кодированием, что и эфирная капсула.
 
 ---
 
@@ -103,27 +105,29 @@ public/                 статика сайта (отдаётся Worker че�
   index.html, site.js   лендинг станции
   credits.html, credits.js  список треков, лицензий и раскрытие ИИ
   widget-frame.html     запасной вариант через iframe
-  admin/                пульт редакции: эфир, настройки «Разбора», очередь, журнал
+  admin/                пульт редакции: эфир, настройки «Разбора», прослушивание (архив/будущее), голосовая лаборатория, журнал
   media/fallback/       launch.m4a (джингл старта), loop.m4a (подложка)
   music/manifest.json   музыкальный манифест (метаданные; аудио — в KV)
   _headers              заголовки CORS/кэширования для статики
 pipeline/               Python-конвейеры
-  news.py               RSS → фильтр → лиды со страниц → TTS → ffmpeg → Worker
-  analysis.py           RSS → источники → LLM → проверка → TTS → Worker («Разбор»)
+  news.py               RSS → фильтр → лиды и контекст → LLM-переписывание → edge-tts → ffmpeg → Worker
+  newstext.py           радийные тексты: диалог главной темы, дайджест, проверка и детерминированный откат
+  analysis.py           RSS → источники → LLM → проверка → edge-tts → Worker («Разбор»)
+  voice_preview.py      голосовая лаборатория: проба edge-tts по заявке из админки
   llm.py                провайдеры Workers AI (Cloudflare) / Gemini / OpenRouter / GitHub Models
   music.py              Jamendo ingest → ffmpeg → publish (KV + манифест)
-  editorial.py          RSS/HTML, белый список, стоп-слова, лиды, варианты дайджеста
-  capsules.py           тексты и метаданные капсул
-  textnorm.py           числа, даты, валюты, сокращения → слова
-  speech.py             Silero v5_ru + Piper fallback, диалог/монолог, склейка WAV
-  audio.py              ffmpeg/ffprobe, loudnorm, QA капсул и музыки
+  editorial.py          RSS/HTML, белый список, стоп-слова, лиды и контекст, варианты дайджеста
+  capsules.py           общие элементы капсул: концовка, обрезка, метаданные
+  textnorm.py           числа, даты, валюты, сокращения → слова (для резервных Silero/Piper)
+  speech.py             edge-tts → Silero v5_ru → Piper, диалог/монолог, склейка WAV
+  audio.py              ffmpeg/ffprobe, loudnorm, QA капсул и музыки, аудио пробы
   api.py                HTTP-клиент Worker с retry и безопасными ошибками
   tests/                unittest-тесты (stdlib)
 scripts/
   set_endpoints.mjs     прописывает URL Worker в embed.js и admin/admin.js
   check_assets.mjs      проверка fallback-аудио и лицензионного манифеста
   make_icons.mjs        генерация PNG-иконок
-.github/workflows/      ci.yml, news.yml, analysis.yml, music.yml
+.github/workflows/      ci.yml, news.yml, analysis.yml, voice-preview.yml, music.yml
 ```
 
 ---
@@ -133,8 +137,8 @@ scripts/
 Нужны Node.js 24+ (из-за `node:sqlite` в тестах Worker), Python 3.10+ (проверено на 3.12/3.14), `ffmpeg` и `ffprobe` в `PATH`.
 
 ```bash
-npm test                                  # 30 Node-тестов Worker
-npm run test:py                           # 117 Python-тестов (без torch: движки замоканы)
+npm test                                  # 33 Node-теста Worker
+npm run test:py                           # 155 Python-тестов (без torch и сети: движки замоканы)
 node scripts/check_assets.mjs             # fallback-аудио и валидация манифеста
 
 python -m pipeline.news --dry-run         # живой RSS: что прошло фильтр
@@ -150,14 +154,19 @@ python -m pipeline.music ingest --dry-run --limit 5   # кандидаты Jamen
 | `WORKER_URL` / `TZ_API_BASE` | адрес Worker; по умолчанию `https://tochka-zvuchit.jam85.workers.dev` |
 | `JAMENDO_CLIENT_ID` | Client ID приложения Jamendo (для `music ingest`) |
 | `LLM_PROVIDER` / `LLM_MODEL` | `cloudflare` (Workers AI, по умолчанию), `gemini`, `openrouter`, `github`; модель |
+| `NEWS_LLM_MODEL` | необязательно: отдельная модель для переписывания новостей (по умолчанию для `cloudflare` — `@cf/meta/llama-4-scout-17b-16e-instruct`) |
 | `GEMINI_API_KEY` / `OPENROUTER_API_KEY` / `GITHUB_TOKEN` | ключ выбранного внешнего LLM-провайдера (для `cloudflare` нужен только `PIPELINE_TOKEN`) |
 | `TZ_RSS_URL` | переопределить RSS (по умолчанию `https://tochka.by/articles/rss/`) |
-| `TZ_TTS_ENGINE` | `auto` (по умолчанию), `silero`, `piper` |
-| `TZ_SILERO_VOICE` / `TZ_SILERO_VOICE_A` / `TZ_SILERO_VOICE_B` | голоса Silero (`baya`, `aidar`, `kseniya`, `xenia`, `eugene`) |
+| `TZ_TTS_ENGINE` | `auto` (по умолчанию, edge → Silero → Piper), `edge`, `silero`, `piper` |
+| `TZ_EDGE_VOICE` / `TZ_EDGE_VOICE_A` / `TZ_EDGE_VOICE_B` | голоса edge-tts: один/монолог, ведущий A, ведущая B (`ru-RU-DmitryNeural`, `en-US-AvaMultilingualNeural`, `ru-RU-SvetlanaNeural`, `en-US-AndrewMultilingualNeural`) |
+| `TZ_EDGE_VOICE_FALLBACK` / `TZ_EDGE_FALLBACK_VOICE_A` / `TZ_EDGE_FALLBACK_VOICE_B` | резервные голоса edge-tts при сбое основного |
+| `TZ_EDGE_RATE` / `TZ_EDGE_PITCH` | темп (`-4%`) и тон (`-3Hz`) edge-tts |
+| `TZ_NEWS_LLM` | `0` — отключить LLM-переписывание новостей (или флаг `--no-llm`) |
+| `TZ_SILERO_VOICE` / `TZ_SILERO_VOICE_A` / `TZ_SILERO_VOICE_B` | голоса резервного Silero (`baya`, `aidar`, `kseniya`, `xenia`, `eugene`) |
 | `PIPER_BIN`, `TZ_VOICES_DIR` | резервный Piper: бинарник и каталог голосов |
 | `TZ_CACHE_DIR` | кэш конвейера (`.pipeline-cache`: Piper, голоса, модель Silero) |
 
-Для Silero локально нужен CPU PyTorch: `pip install torch --index-url https://download.pytorch.org/whl/cpu`, затем `pip install -r pipeline/requirements-news.txt`. Модель `v5_ru.pt` (~100 МБ) скачается в `.pipeline-cache/silero` при первом синтезе. Для музыки достаточно `pip install -r pipeline/requirements.txt`.
+Для edge-tts достаточно `pip install -r pipeline/requirements-news.txt` и `ffmpeg`. Для резервного Silero локально нужен CPU PyTorch: `pip install torch --index-url https://download.pytorch.org/whl/cpu`; модель `v5_ru.pt` (~100 МБ) скачается в `.pipeline-cache/silero` при первом синтезе. Для музыки достаточно `pip install -r pipeline/requirements.txt`. Голосовую лабораторию можно проверить локально без Worker: `python -X utf8 -m pipeline.voice_preview` (нужны переменные `PREVIEW_ID`, `MODE`, `PAYLOAD`, `PIPELINE_TOKEN`; результат уйдёт в Worker).
 
 Примеры:
 
@@ -188,7 +197,7 @@ python -X utf8 -m pipeline.music publish
 | Secret | `JAMENDO_CLIENT_ID` | Client ID приложения Jamendo (devportal.jamendo.com) |
 | Secret | `GEMINI_API_KEY` / `OPENROUTER_API_KEY` | необязательно, если меняете LLM-провайдера |
 | Variable | `WORKER_URL` | `https://tochka-zvuchit.jam85.workers.dev` |
-| Variable | `LLM_PROVIDER` / `LLM_MODEL` | необязательно: по умолчанию `cloudflare` (Workers AI) |
+| Variable | `LLM_PROVIDER` / `LLM_MODEL` / `NEWS_LLM_MODEL` | необязательно: по умолчанию `cloudflare` (Workers AI); для новостей — Llama 4 Scout |
 | Variable | `TZ_RSS_URL` | необязательно: другой RSS |
 
 Для «Разбора» по умолчанию используется binding `AI` в Worker — новых секретов не нужно, только `PIPELINE_TOKEN`. GitHub Models закрыт 30.07.2026; при желании можно переключиться на Gemini/OpenRouter, добавив ключ.
@@ -207,7 +216,7 @@ npx wrangler deploy --config worker/wrangler.jsonc
 ```
 
 - `ADMIN_TOKEN` — отдельная длинная случайная строка для входа в `/admin/`; в браузере хранится только в `localStorage`/`sessionStorage`.
-- `GITHUB_TOKEN` в Worker — fine-grained PAT с правом **Actions: Read and write** на репозиторий (нужен для ручного dispatch `news.yml` / `analysis.yml` из админки). Без него эфир и cron работают, но ручной запуск из пульта не сработает.
+- `GITHUB_TOKEN` в Worker — fine-grained PAT с правом **Actions: Read and write** на репозиторий (нужен для ручного dispatch `news.yml` / `analysis.yml` из админки и для запуска `voice-preview.yml` из голосовой лаборатории). Без него эфир и cron работают, ручной запуск из пульта и проба голоса не сработают.
 - `ASSETS_BASE`, `GITHUB_REPO`, `GITHUB_REF` заданы в `worker/wrangler.jsonc`.
 
 Проверка после деплоя:
@@ -221,7 +230,7 @@ curl -I https://tochka-zvuchit.jam85.workers.dev/embed.js
 ### 3. Первый запуск
 
 1. **Music pipeline** (`workflow_dispatch`, `limit=80`, `target=250`): скачивает и загружает первую партию лицензионных треков, публикует манифест и коммитит его. Повторяйте, пока в библиотеке не станет 250 треков (или дождитесь ежедневных запусков).
-2. **News pipeline** (`force=true` при необходимости): соберёт короткие/расширенные главные темы и дайджесты.
+2. **News pipeline** (`force=true` при необходимости): соберёт главные темы-диалоги и дайджесты; LLM-переписывание работает через Workers AI, при сбое — детерминированный откат.
 3. **Analysis pipeline** (`force=true`): соберёт первый «Разбор» через Workers AI (нужен только `PIPELINE_TOKEN`; при желании — Gemini/OpenRouter).
 4. Откройте `/admin/`, введите `ADMIN_TOKEN` и нажмите **«Запустить эфир»**.
 5. Проверьте `/`, `/admin/`, `/credits.html` и встроенный виджет.
@@ -266,8 +275,9 @@ curl -I https://tochka-zvuchit.jam85.workers.dev/embed.js
 | GET | `/api/health` | публичный | проверка живости |
 | GET | `/api/now` | публичный | текущий отрезок, offset, состав, слот |
 | GET | `/api/credits` | публичный | треки с авторами/лицензиями и раскрытие ИИ/озвучки |
-| GET/HEAD | `/api/audio/capsule/:id.m4a` | публичный | аудио капсулы из KV с Range |
+| GET/HEAD | `/api/audio/capsule/:id.m4a` | публичный | аудио капсулы из KV с Range (включая архивные и ещё не вышедшие) |
 | GET/HEAD | `/api/audio/music/:id.m4a` | публичный | аудио трека из KV с Range |
+| GET/HEAD | `/api/audio/preview/:id.m4a` | публичный (ID случаен, TTL 1 ч) | аудио голосовой пробы из KV |
 | POST | `/api/pipeline/check` | `PIPELINE_TOKEN` | `new` guid, недавние капсулы и разборы, настройки «Разбора» |
 | POST | `/api/pipeline/ingest` | `PIPELINE_TOKEN` | загрузка 1–6 капсул (`digest`/`main`/`analysis`, 10–180 с) |
 | POST | `/api/pipeline/rebuild` | `PIPELINE_TOKEN`/`ADMIN_TOKEN` | пересборка будущих сегментов (1–36 ч) |
@@ -275,11 +285,15 @@ curl -I https://tochka-zvuchit.jam85.workers.dev/embed.js
 | POST | `/api/pipeline/music/upload` | `PIPELINE_TOKEN` | загрузка аудио трека (base64 M4A) в KV |
 | POST | `/api/pipeline/music` | `PIPELINE_TOKEN` | публикация манифеста в D1 + пересборка |
 | POST | `/api/pipeline/article` | `PIPELINE_TOKEN` | загрузка HTML статьи `tochka.by` в обход анти-бот проверки для GitHub Actions |
-| POST | `/api/pipeline/llm` | `PIPELINE_TOKEN` | LLM через Workers AI binding (для «Разбора») |
+| POST | `/api/pipeline/llm` | `PIPELINE_TOKEN` | LLM через Workers AI binding (новости и «Разбор») |
 | POST | `/api/pipeline/report` | `PIPELINE_TOKEN` | запись события в журнал |
+| POST | `/api/pipeline/voice-preview` | `PIPELINE_TOKEN` | результат голосовой пробы из `voice-preview.yml` (аудио или ошибка) |
 | GET | `/api/admin/status` | `ADMIN_TOKEN` | состояние эфира, очереди, настройки, события |
 | POST | `/api/admin/start` / `stop` / `rebuild` / `emergency` | `ADMIN_TOKEN` | управление эфиром |
 | POST | `/api/admin/analysis` | `ADMIN_TOKEN` | формат (`dialogue`/`monologue`) и частота (`hourly`/`twice`/`off`) |
+| GET | `/api/admin/capsules?view=archive\|upcoming` | `ADMIN_TOKEN` | прослушивание: архив с фильтрами/поиском (`kind`, `period`, `q`, `limit`, `offset`) или будущие слоты + весь активный запас |
+| POST | `/api/admin/voice-preview` | `ADMIN_TOKEN` | запуск голосовой пробы (`mode`, `text`, `voiceA`, `voiceB`, `rate`, `pitch`) |
+| GET | `/api/admin/voice-preview/:id` | `ADMIN_TOKEN` | статус пробы (`queued`/`done`/`error`) и ссылка на аудио |
 
 ---
 
@@ -290,9 +304,10 @@ curl -I https://tochka-zvuchit.jam85.workers.dev/embed.js
 - **Cloudflare KV** — 1 ГБ хранения и 1 000 записей/день. 250 треков AAC 96k ≈ 0,75–0,8 ГБ; вместе с капсулами (7 дней, обычно десятки мегабайт) это близко к лимиту, поэтому библиотека ограничена 280 треками. Аудио в Git не коммитится — только манифест.
 - **Cloudflare D1** — 5 млн чтений и 100 тыс. записей в день; хранение 72 часов сегментов и событий укладывается с запасом.
 - **Jamendo API** — бесплатный Client ID, лимиты запросов; `music ingest` делает ~33 жанровых запроса за запуск. Скачиваются только треки с `audiodownload_allowed=true` и лицензиями CC0/CC BY; атрибуция обязательна и публикуется на `/credits.html`.
-- **Workers AI** — бесплатные 10 000 Neurons/день; при исчерпании лимита или сбое модели «Разбор» пропускается, новости и музыка работают. GitHub Models закрыт 30.07.2026; для стабильной альтернативы можно задать бесплатный ключ Gemini API или OpenRouter (`LLM_PROVIDER`, `LLM_MODEL`, секрет).
-- **Silero TTS** — лицензия CC BY-NC 4.0 (некоммерческое использование); принята для некоммерческого эфира. При необходимости полностью лицензионно чистого варианта: `TZ_TTS_ENGINE=piper` (голоса CC0), но звучание более синтетическое.
-- **Piper** — бинарник и голоса кэшируются в GitHub Actions; при смене версии/голосов обновите ключ кэша в workflow.
+- **Workers AI** — бесплатные 10 000 Neurons/день; при исчерпании лимита или сбое модели новости переходят на детерминированный откат (эфир не останавливается), «Разбор» пропускается, музыка работает. GitHub Models закрыт 30.07.2026; для стабильной альтернативы можно задать бесплатный ключ Gemini API или OpenRouter (`LLM_PROVIDER`, `LLM_MODEL`, секрет).
+- **edge-tts** — бесплатный неофициальный доступ к нейроголосам Microsoft (серая зона по условиям сервиса, возможны обрывы соединения и ограничения по IP). Закрывается повторами, резервными голосами и автоматическим откатом на Silero → Piper; перед раскаткой проверяйте доступность из GitHub Actions через голосовую лабораторию. Официальный аналог — Azure Speech (платный, требует ключ).
+- **Silero TTS** — резервный движок, лицензия CC BY-NC 4.0 (некоммерческое использование); принята для некоммерческого эфира. При необходимости полностью локального варианта: `TZ_TTS_ENGINE=silero` (только Silero → Piper) или `piper` (только голоса CC0), но звучание более синтетическое.
+- **Piper** — бинарник и голоса кэшируются в GitHub Actions; при смене версии/голосов обновите ключ кэша в workflow. Для `voice-preview.yml` PyTorch не нужен: workflow ставит только `edge-tts`, `certifi` и ffmpeg, поэтому проба готовится за десятки секунд.
 - **Сбой после ingest** — если капсулы загружены, а `/api/pipeline/rebuild` не ответил, нажмите «Пересобрать сетку» в админке или перезапустите нужный workflow с `force=true`.
 
 ---

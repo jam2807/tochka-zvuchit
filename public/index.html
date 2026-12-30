@@ -339,13 +339,13 @@
         <div class="grid-4">
           <article class="card steps">
             <div class="step"><h3>Новости</h3></div>
-            <p>Каждые 10 минут портал отдаёт RSS-ленту. Материалы чистятся от HTML, проходят белый список рубрик и стоп-слова; первый абзац статьи читается со страницы tochka.by.</p>
-            <div class="tech-list"><span>RSS + статья</span><span>стоп-слова</span><span>белый список рубрик</span></div>
+            <p>Каждые 10 минут портал отдаёт RSS-ленту. Материалы чистятся от HTML, проходят белый список рубрик и стоп-слова; лид и текст статьи читаются со страницы tochka.by. LLM превращает факты в короткий радийный диалог двух ведущих или дайджест, а числа и имена сверяются с источником.</p>
+            <div class="tech-list"><span>RSS + статья</span><span>LLM + проверка фактов</span><span>белый список рубрик</span></div>
           </article>
           <article class="card steps">
             <div class="step"><h3>Голос</h3></div>
-            <p>Озвучка — Silero TTS v5_ru: один голос для новостей, два — для диалога ведущих в «Разборе». При сбое подстраховывает Piper. Под голосом тихо звучит музыкальная подложка.</p>
-            <div class="tech-list"><span>Silero TTS</span><span>Piper fallback</span><span>AAC 64 kbps</span></div>
+            <p>Озвучка — нейроголоса edge-tts: низкий мягкий Дмитрий ведёт дайджест, в главных темах и «Разборе» он беседует с Авой. При сбое подстраховывают Silero TTS v5_ru и Piper. Под голосом тихо звучит музыкальная подложка.</p>
+            <div class="tech-list"><span>edge-tts</span><span>Silero / Piper fallback</span><span>AAC 96 kbps</span></div>
           </article>
           <article class="card steps">
             <div class="step"><h3>Музыка</h3></div>
@@ -419,7 +419,7 @@
             <span class="brand-mark" aria-hidden="true"><i></i><i></i></span>
             <span><strong>Точка Звучит</strong><small>Портал, который звучит</small></span>
           </a>
-          <p>Новости принадлежат их правообладателям. Музыка — Jamendo, только CC0 и CC BY; озвучка — Silero TTS (CC BY-NC 4.0), резервный голос Piper. Эфир работает автоматически на бесплатных тарифах Cloudflare и GitHub Actions.</p>
+          <p>Новости принадлежат их правообладателям. Музыка — Jamendo, только CC0 и CC BY; озвучка — edge-tts, резервные движки Silero TTS (CC BY-NC 4.0) и Piper. Тексты новостей и разборов готовятся с помощью ИИ. Эфир работает автоматически на бесплатных тарифах Cloudflare и GitHub Actions.</p>
         </div>
         <div class="footer-links">
           <a href="https://tochka.by/" target="_blank" rel="noopener noreferrer">tochka.by</a>

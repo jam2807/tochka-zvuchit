@@ -202,6 +202,11 @@ def worker_llm(system: str, user: str, model: str = "") -> dict[str, Any]:
     return pipeline_call("/api/pipeline/llm", payload, timeout=120.0, attempts=2)
 
 
+def voice_preview_report(payload: dict[str, Any]) -> dict[str, Any]:
+    """Отправляет результат голосовой пробы из workflow voice-preview.yml в Worker."""
+    return pipeline_call("/api/pipeline/voice-preview", payload, timeout=60.0, attempts=2)
+
+
 def music(manifest: dict[str, Any]) -> dict[str, Any]:
     """Публикует музыкальный манифест в Worker (после загрузки аудио в KV)."""
     return pipeline_call("/api/pipeline/music", {"manifest": manifest}, timeout=90.0)

@@ -1,7 +1,9 @@
 # Новостной и аналитический конвейеры (python -m pipeline.news / pipeline.analysis).
-# TTS: Silero v5_ru (torch CPU ставится отдельным шагом workflow, модель кэшируется
-# в .pipeline-cache/silero), резервный Piper скачивается отдельно.
+# TTS: основной движок — edge-tts (нейроголоса, без ключей); резерв — Silero v5_ru
+# (torch CPU ставится отдельным шагом workflow, модель кэшируется в .pipeline-cache/silero),
+# технический fallback — Piper (скачивается отдельно).
 # ffmpeg/ffprobe берутся из окружения runner.
+edge-tts>=7.4.3,<8
 certifi>=2024.2.2
 numpy>=1.26
 scipy>=1.11

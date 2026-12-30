@@ -62,8 +62,43 @@
   var upcomingMeta = $('upcomingMeta');
   var upcomingBody = $('upcomingBody');
   var upcomingEmpty = $('upcomingEmpty');
-  var queueMeta = $('queueMeta');
-  var capsuleList = $('capsuleList');
+  var listenMeta = $('listenMeta');
+  var listenTabArchive = $('listenTabArchive');
+  var listenTabUpcoming = $('listenTabUpcoming');
+  var listenUpcomingBadge = $('listenUpcomingBadge');
+  var listenArchivePane = $('listenArchivePane');
+  var listenUpcomingPane = $('listenUpcomingPane');
+  var listenKind = $('listenKind');
+  var listenPeriod = $('listenPeriod');
+  var listenQuery = $('listenQuery');
+  var btnListenArchiveRefresh = $('btnListenArchiveRefresh');
+  var archiveList = $('archiveList');
+  var btnArchiveMore = $('btnArchiveMore');
+  var upcomingListenMeta = $('upcomingListenMeta');
+  var upcomingScheduledList = $('upcomingScheduledList');
+  var btnUpcomingMore = $('btnUpcomingMore');
+  var waitingMeta = $('waitingMeta');
+  var upcomingWaitingList = $('upcomingWaitingList');
+  var listenPlayer = $('listenPlayer');
+  var listenPlayerTitle = $('listenPlayerTitle');
+  var listenAudio = $('listenAudio');
+  var btnListenClose = $('btnListenClose');
+
+  var labMode = $('labMode');
+  var labVoiceA = $('labVoiceA');
+  var labVoiceB = $('labVoiceB');
+  var labVoiceBField = $('labVoiceBField');
+  var labRate = $('labRate');
+  var labPitch = $('labPitch');
+  var labText = $('labText');
+  var labTextLabel = $('labTextLabel');
+  var labHint = $('labHint');
+  var btnLabRun = $('btnLabRun');
+  var labStatus = $('labStatus');
+  var labResult = $('labResult');
+  var labAudio = $('labAudio');
+  var labResultMeta = $('labResultMeta');
+
   var eventsMeta = $('eventsMeta');
   var eventsList = $('eventsList');
   var analysisFormat = $('analysisFormat');
@@ -89,6 +124,34 @@
   var itemEls = [];
   var toastTimer = 0;
   var modalResolve = null;
+
+  // Listening room / voice lab state.
+  var ARCHIVE_PAGE = 20;
+  var UPCOMING_PAGE = 20;
+  var listenView = 'archive';
+  var archiveItems = [];
+  var archiveOffset = 0;
+  var archiveTotal = 0;
+  var archiveHasMore = false;
+  var archiveSeq = 0;
+  var archiveLoading = false;
+  var upcomingData = null;
+  var upcomingScheduledShown = UPCOMING_PAGE;
+  var upcomingSeq = 0;
+  var activePlayId = null;
+  var labPollTimer = 0;
+  var labPollToken = 0;
+  var labRunning = false;
+  var labLastSampleMode = '';
+  var listenQueryTimer = 0;
+  var LAB_SAMPLES = {
+    single: 'Белорусский музей получил в дар работы всемирно известного скульптора. Щедрый презент в канун Нового года получил Музей Марка Шагала в Витебске. Подробнее — на портале Точка.бай.',
+    dialogue: 'A: Белорусский музей получил в дар работы всемирно известного скульптора.\nB: Щедрый презент в канун Нового года получил Музей Марка Шагала в Витебске.\nA: Подробнее — на портале Точка.бай.',
+  };
+  var LAB_HINTS = {
+    single: 'Один ведущий прочитает весь текст целиком. Числа и даты можно писать цифрами — edge-tts читает их сам.',
+    dialogue: 'Каждая строка — отдельная реплика. Можно начинать строки с «A:» и «B:» или просто чередовать: первая строка — A, вторая — B. От 2 до 6 реплик, всего до 600 знаков.',
+  };
 
   // ------------------------------------------------------------------ utils
 
@@ -301,6 +364,9 @@
     appView.hidden = true;
     loginView.hidden = false;
     state = null;
+    stopLabPoll();
+    setLabRunning(false);
+    closeListeningPlayer();
     document.title = 'Вход — Точка Звучит';
     window.setTimeout(function () { try { loginToken.focus(); } catch (e) {} }, 30);
   }
@@ -382,7 +448,7 @@
         var message = onOk(res, warns);
         if (warns.length) toast((message ? message + ' ' : '') + 'Замечание: ' + warns.join('; '), 'warn');
         else if (message) toast(message, 'success');
-        return loadStatus({ silent: true });
+        return loadStatus({ silent: true }).then(function () { reloadListening(); });
       })
       .catch(function (err) {
         if (err && err.status === 401) {
@@ -413,6 +479,7 @@
         loginRemember.checked = false;
         applyStatus(data);
         showApp();
+        loadArchive(true);
       })
       .catch(function (err) {
         token = '';
@@ -439,9 +506,16 @@
     });
   }
 
+  function reloadListening() {
+    if (!token) return;
+    if (listenView === 'upcoming') loadUpcoming();
+    else loadArchive(true);
+  }
+
   function onRefresh() {
     if (busy) return;
     loadStatus({ silent: false });
+    reloadListening();
   }
 
   function onStart() {
@@ -692,7 +766,6 @@
     }
 
     renderUpcoming();
-    renderCapsules();
     renderEvents();
     updateNowProgress(true);
   }
@@ -782,7 +855,21 @@
       var speech = Array.isArray(seg.speech) ? seg.speech : [];
       if (speech.length) {
         speech.forEach(function (sp) {
-          speechTd.appendChild(el('span', '', capsuleKindLabel(sp.kind) + ' · ' + (sp.title || '')));
+          var line = el('div', 'speech-line');
+          if (sp.id) {
+            var play = el('button', 'play-btn play-btn-sm', '▶');
+            play.type = 'button';
+            play.title = 'Прослушать: ' + (sp.title || '');
+            play.setAttribute('aria-label', 'Прослушать: ' + (sp.title || ''));
+            play.addEventListener('click', function (ev) {
+              ev.stopPropagation();
+              playCapsule({ id: sp.id, title: sp.title, kind: sp.kind, audioUrl: '/api/audio/capsule/' + encodeURIComponent(sp.id) + '.m4a' });
+            });
+            line.appendChild(play);
+          }
+          var txt = el('span', '', capsuleKindLabel(sp.kind) + ' · ' + (sp.title || ''));
+          line.appendChild(txt);
+          speechTd.appendChild(line);
           speechTd.appendChild(el('small', '', fmtDur(sp.duration) + (sp.id ? ' · ' + sp.id : '')));
         });
       } else {
@@ -795,63 +882,430 @@
     upcomingEmpty.hidden = list.length > 0;
   }
 
-  function renderCapsules() {
-    clear(capsuleList);
-    var caps = (state.queues && state.queues.capsules) || {};
-    var recent = Array.isArray(caps.recent) ? caps.recent : [];
-    queueMeta.textContent = (caps.total || 0) + ' активных · ' + (caps.seenCount || 0) + ' увидено';
-    if (!recent.length) {
-      capsuleList.appendChild(el('div', 'empty', 'Капсул пока нет. Первый запуск news.yml добавит в эфир дайджест и главную тему.'));
+  // ------------------------------------------------------------------ listening room
+
+  function audioUrl(path) {
+    if (!path) return '';
+    return API_BASE + path;
+  }
+
+  function syncPlayButtons() {
+    var btns = document.querySelectorAll('.play-btn[data-play-id]');
+    for (var i = 0; i < btns.length; i++) {
+      var id = btns[i].getAttribute('data-play-id');
+      var playing = activePlayId === id && !listenPlayer.hidden && !listenAudio.paused;
+      btns[i].textContent = playing ? '❚❚' : '▶';
+      btns[i].title = playing ? 'Пауза' : 'Прослушать';
+    }
+    var rows = document.querySelectorAll('.listen-item[data-capsule-id]');
+    for (var j = 0; j < rows.length; j++) {
+      var rid = rows[j].getAttribute('data-capsule-id');
+      if (rid === activePlayId && !listenPlayer.hidden) rows[j].classList.add('is-playing');
+      else rows[j].classList.remove('is-playing');
+    }
+  }
+
+  function playCapsule(item) {
+    if (!item || !item.id) return;
+    var src = audioUrl(item.audioUrl || ('/api/audio/capsule/' + encodeURIComponent(item.id) + '.m4a'));
+    if (activePlayId === item.id && !listenPlayer.hidden && listenAudio.getAttribute('src')) {
+      if (listenAudio.paused) {
+        var pr = listenAudio.play();
+        if (pr && pr.catch) pr.catch(function () {});
+      } else {
+        listenAudio.pause();
+      }
       return;
     }
-    recent.forEach(function (c) {
-      var row = el('div', 'capsule');
-      var left = el('div');
-      left.appendChild(el('div', 'capsule-title', c.title || 'Без названия'));
-      var meta = el('div', 'capsule-meta');
-      meta.appendChild(el('span', 'mini-chip' + (c.kind === 'main' ? ' main' : ''), capsuleKindLabel(c.kind)));
-      if (c.rubric) meta.appendChild(el('span', '', c.rubric));
-      if (c.voice) meta.appendChild(el('span', '', 'голос: ' + c.voice));
-      meta.appendChild(el('span', '', fmtDur(c.duration)));
-      if (c.createdAt) meta.appendChild(el('span', '', fmtDateTime(c.createdAt)));
-      if (c.sourcesCount) meta.appendChild(el('span', '', 'источников: ' + c.sourcesCount));
-      var link = safeHttpUrl(c.link);
-      if (link) {
-        var a = el('a', '', 'Материал ↗');
-        a.href = link;
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-        meta.appendChild(a);
+    activePlayId = item.id;
+    listenPlayerTitle.textContent = capsuleKindLabel(item.kind || 'main') + ' · ' + (item.title || item.id);
+    listenPlayer.hidden = false;
+    document.body.classList.add('has-listen-player');
+    listenAudio.src = src;
+    try { listenAudio.currentTime = 0; } catch (e) {}
+    var p = listenAudio.play();
+    if (p && p.catch) p.catch(function () {});
+    syncPlayButtons();
+  }
+
+  function closeListeningPlayer() {
+    try { listenAudio.pause(); } catch (e) {}
+    listenAudio.removeAttribute('src');
+    try { listenAudio.load(); } catch (e) {}
+    activePlayId = null;
+    listenPlayer.hidden = true;
+    document.body.classList.remove('has-listen-player');
+    syncPlayButtons();
+  }
+
+  function capsuleStatusText(item) {
+    if (item.status === 'live') return 'сейчас в эфире';
+    if (item.status === 'aired') return 'вышла в эфир';
+    if (item.status === 'queued') return 'запланирована';
+    if (item.status === 'waiting') return 'в запасе';
+    return 'в архиве';
+  }
+
+  function buildCapsuleRow(item, opts) {
+    opts = opts || {};
+    var row = el('div', 'listen-item' + (activePlayId === item.id ? ' is-playing' : ''));
+    row.setAttribute('data-capsule-id', item.id);
+
+    var play = el('button', 'play-btn', '▶');
+    play.type = 'button';
+    play.setAttribute('data-play-id', item.id);
+    play.setAttribute('aria-label', 'Прослушать: ' + (item.title || ''));
+    play.title = 'Прослушать';
+    play.addEventListener('click', function () { playCapsule(item); });
+    row.appendChild(play);
+
+    var body = el('div', 'listen-body');
+    body.appendChild(el('div', 'capsule-title', item.title || 'Без названия'));
+    var meta = el('div', 'capsule-meta');
+    meta.appendChild(el('span', 'mini-chip' + (item.kind === 'main' ? ' main' : ''), capsuleKindLabel(item.kind)));
+    if (item.rubric) meta.appendChild(el('span', '', item.rubric));
+    if (opts.timeText) meta.appendChild(el('span', 'listen-when', opts.timeText));
+    if (item.status) meta.appendChild(el('span', 'listen-status is-' + item.status, capsuleStatusText(item)));
+    if (opts.queuePos) meta.appendChild(el('span', '', 'очередь №' + opts.queuePos));
+    if (item.voice) meta.appendChild(el('span', 'listen-voice', 'голос: ' + item.voice));
+    meta.appendChild(el('span', '', fmtDur(item.duration)));
+    if (item.createdAt && !opts.hideCreated) meta.appendChild(el('span', '', 'создана ' + fmtDateTime(item.createdAt)));
+    var srcs = Array.isArray(item.sources) ? item.sources : [];
+    if (srcs.length) meta.appendChild(el('span', '', 'источников: ' + srcs.length));
+    var link = safeHttpUrl(item.link);
+    if (link) {
+      var a = el('a', '', 'Материал ↗');
+      a.href = link;
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      meta.appendChild(a);
+    }
+    body.appendChild(meta);
+
+    if (item.text) {
+      var det = el('details', 'analysis-script listen-script');
+      det.appendChild(el('summary', '', item.kind === 'analysis' ? 'Сценарий разбора и источники' : 'Текст и источники'));
+      det.appendChild(el('pre', '', item.text));
+      if (srcs.length) {
+        var list = el('ul', 'analysis-sources');
+        srcs.forEach(function (s) {
+          var li = el('li');
+          var sl = safeHttpUrl(s.link);
+          if (sl) {
+            var sa = el('a', '', s.title || sl);
+            sa.href = sl;
+            sa.target = '_blank';
+            sa.rel = 'noopener noreferrer';
+            li.appendChild(sa);
+          } else {
+            li.textContent = s.title || '';
+          }
+          list.appendChild(li);
+        });
+        det.appendChild(list);
       }
-      left.appendChild(meta);
-      if (c.kind === 'analysis' && c.text) {
-        var det = el('details', 'analysis-script');
-        det.appendChild(el('summary', '', 'Сценарий разбора и источники'));
-        det.appendChild(el('pre', '', c.text));
-        var srcs = Array.isArray(c.sources) ? c.sources : [];
-        if (srcs.length) {
-          var list = el('ul', 'analysis-sources');
-          srcs.forEach(function (s) {
-            var li = el('li');
-            var sl = safeHttpUrl(s.link);
-            if (sl) {
-              var sa = el('a', '', s.title || sl);
-              sa.href = sl;
-              sa.target = '_blank';
-              sa.rel = 'noopener noreferrer';
-              li.appendChild(sa);
-            } else {
-              li.textContent = s.title || '';
-            }
-            list.appendChild(li);
-          });
-          det.appendChild(list);
-        }
-        left.appendChild(det);
+      body.appendChild(det);
+    }
+    row.appendChild(body);
+    return row;
+  }
+
+  function handleListenError(err, targetList, message) {
+    if (err && err.status === 401) {
+      handleAuthError('Токен не подошёл. Войдите снова.');
+      return;
+    }
+    var msg = (err && err.message) || 'сеть недоступна';
+    if (targetList) {
+      clear(targetList);
+      targetList.appendChild(el('div', 'empty', message + ': ' + msg));
+    }
+    toast(message + ': ' + msg, 'error');
+  }
+
+  function archiveQuery(offset) {
+    var q = 'view=archive&limit=' + ARCHIVE_PAGE + '&offset=' + offset;
+    if (listenKind.value) q += '&kind=' + encodeURIComponent(listenKind.value);
+    if (listenPeriod.value) q += '&period=' + encodeURIComponent(listenPeriod.value);
+    var text = listenQuery.value.trim();
+    if (text) q += '&q=' + encodeURIComponent(text);
+    return q;
+  }
+
+  function loadArchive(reset) {
+    if (!token) return;
+    if (!reset && archiveLoading) return;
+    archiveSeq += 1;
+    var seq = archiveSeq;
+    archiveLoading = true;
+    if (reset) {
+      archiveOffset = 0;
+      archiveItems = [];
+      archiveHasMore = false;
+      btnArchiveMore.hidden = true;
+      clear(archiveList);
+      archiveList.appendChild(el('div', 'empty', 'Загружаем архив…'));
+    }
+    btnListenArchiveRefresh.disabled = true;
+    api('/api/admin/capsules?' + archiveQuery(archiveOffset))
+      .then(function (data) {
+        if (seq !== archiveSeq) return;
+        var items = Array.isArray(data.items) ? data.items : [];
+        archiveTotal = Number(data.total) || 0;
+        archiveHasMore = Boolean(data.hasMore);
+        archiveItems = reset ? items : archiveItems.concat(items);
+        archiveOffset = archiveItems.length;
+        renderArchiveList();
+        listenMeta.textContent = 'В архиве: ' + archiveTotal + ' капсул · обновлено ' + fmtClock(nowSec(), true);
+      })
+      .catch(function (err) {
+        if (seq !== archiveSeq) return;
+        handleListenError(err, archiveList, 'Не удалось загрузить архив');
+      })
+      .then(function () {
+        if (seq !== archiveSeq) return;
+        archiveLoading = false;
+        btnListenArchiveRefresh.disabled = false;
+      });
+  }
+
+  function renderArchiveList() {
+    clear(archiveList);
+    if (!archiveItems.length) {
+      var filtered = Boolean(listenKind.value || listenQuery.value.trim() || (listenPeriod.value && listenPeriod.value !== 'all'));
+      archiveList.appendChild(el('div', 'empty', filtered ? 'По выбранным фильтрам капсул нет.' : 'В архиве пока нет капсул.'));
+      btnArchiveMore.hidden = true;
+      return;
+    }
+    archiveItems.forEach(function (item) {
+      var timeText = '';
+      if (item.airedAt) {
+        timeText = (item.status === 'live' ? 'в эфире с ' : 'в эфире ') + fmtDateTime(item.airedAt);
+      } else if (item.futureAt) {
+        timeText = 'выйдет ' + fmtDateTime(item.futureAt);
       }
-      row.appendChild(left);
-      capsuleList.appendChild(row);
+      archiveList.appendChild(buildCapsuleRow(item, { timeText: timeText }));
     });
+    btnArchiveMore.hidden = !archiveHasMore;
+    btnArchiveMore.textContent = 'Показать ещё (' + Math.max(0, archiveTotal - archiveItems.length) + ')';
+    syncPlayButtons();
+  }
+
+  function loadUpcoming() {
+    if (!token) return;
+    upcomingSeq += 1;
+    var seq = upcomingSeq;
+    upcomingListenMeta.textContent = 'Загружаем…';
+    waitingMeta.textContent = '—';
+    clear(upcomingScheduledList);
+    clear(upcomingWaitingList);
+    upcomingScheduledList.appendChild(el('div', 'empty', 'Загружаем расписание…'));
+    api('/api/admin/capsules?view=upcoming')
+      .then(function (data) {
+        if (seq !== upcomingSeq) return;
+        upcomingData = data;
+        upcomingScheduledShown = UPCOMING_PAGE;
+        renderUpcomingListening();
+        listenUpcomingBadge.hidden = false;
+        listenUpcomingBadge.textContent = String(data.queueTotal || 0);
+        listenMeta.textContent = 'Впереди: ' + (data.scheduledTotal || 0) + ' слотов · в запасе: ' + (data.queueTotal || 0) + ' капсул';
+      })
+      .catch(function (err) {
+        if (seq !== upcomingSeq) return;
+        handleListenError(err, upcomingScheduledList, 'Не удалось загрузить будущий эфир');
+        upcomingListenMeta.textContent = '—';
+      });
+  }
+
+  function renderUpcomingListening() {
+    var data = upcomingData || {};
+    var scheduled = Array.isArray(data.scheduled) ? data.scheduled : [];
+    var waiting = Array.isArray(data.waiting) ? data.waiting : [];
+    clear(upcomingScheduledList);
+    clear(upcomingWaitingList);
+
+    if (!scheduled.length) {
+      upcomingScheduledList.appendChild(el('div', 'empty', 'В расписании пока нет речевых слотов. Нажмите «Пересобрать сетку».'));
+      upcomingListenMeta.textContent = '0 слотов';
+      btnUpcomingMore.hidden = true;
+    } else {
+      upcomingScheduledShown = Math.min(Math.max(upcomingScheduledShown, UPCOMING_PAGE), scheduled.length);
+      scheduled.slice(0, upcomingScheduledShown).forEach(function (item) {
+        var timeText = fmtDateTime(item.startsAt) + '–' + fmtClock(item.endsAt) + (item.slotLabel ? ' · ' + item.slotLabel : '');
+        upcomingScheduledList.appendChild(buildCapsuleRow(item, { timeText: timeText, hideCreated: true }));
+      });
+      upcomingListenMeta.textContent = 'Слотов: ' + scheduled.length + (data.horizonEnd ? ' · горизонт до ' + fmtDateTime(data.horizonEnd) : '');
+      btnUpcomingMore.hidden = scheduled.length <= upcomingScheduledShown;
+      btnUpcomingMore.textContent = 'Показать ещё слоты (' + Math.max(0, scheduled.length - upcomingScheduledShown) + ')';
+    }
+
+    if (!waiting.length) {
+      upcomingWaitingList.appendChild(el('div', 'empty', 'Весь активный запас уже расставлен в ближайших слотах.'));
+      waitingMeta.textContent = 'Очередь пуста';
+    } else {
+      waiting.forEach(function (item) {
+        var timeText = item.estimatedAt ? '≈ ' + fmtDateTime(item.estimatedAt) : '≈ после ближайшего слота';
+        upcomingWaitingList.appendChild(buildCapsuleRow(item, { timeText: timeText, queuePos: item.position, hideCreated: true }));
+      });
+      waitingMeta.textContent = 'Ожидают: ' + (data.queueTotal || waiting.length) + (data.nextSlotsFrom ? ' · оценка после ' + fmtDateTime(data.nextSlotsFrom) : '');
+    }
+    syncPlayButtons();
+  }
+
+  function setListenView(view) {
+    listenView = view === 'upcoming' ? 'upcoming' : 'archive';
+    var isArchive = listenView === 'archive';
+    listenTabArchive.classList.toggle('is-active', isArchive);
+    listenTabUpcoming.classList.toggle('is-active', !isArchive);
+    listenTabArchive.setAttribute('aria-selected', isArchive ? 'true' : 'false');
+    listenTabUpcoming.setAttribute('aria-selected', isArchive ? 'false' : 'true');
+    listenArchivePane.hidden = !isArchive;
+    listenUpcomingPane.hidden = isArchive;
+    if (isArchive) loadArchive(true);
+    else loadUpcoming();
+  }
+
+  // ------------------------------------------------------------------ voice lab
+
+  function updateLabModeUI(forceSample) {
+    var mode = labMode.value === 'dialogue' ? 'dialogue' : 'single';
+    labVoiceBField.hidden = mode !== 'dialogue';
+    labTextLabel.textContent = mode === 'dialogue' ? 'Текст пробы — по реплике на строку' : 'Текст пробы';
+    labHint.textContent = LAB_HINTS[mode];
+    var current = labText.value.trim();
+    var previousSample = LAB_SAMPLES[labLastSampleMode] || '';
+    if (forceSample || !current || current === previousSample) {
+      if (labLastSampleMode !== mode || forceSample) labText.value = LAB_SAMPLES[mode];
+    }
+    labLastSampleMode = mode;
+  }
+
+  function stopLabPoll() {
+    labPollToken += 1;
+    if (labPollTimer) {
+      window.clearTimeout(labPollTimer);
+      labPollTimer = 0;
+    }
+  }
+
+  function setLabRunning(running) {
+    labRunning = Boolean(running);
+    btnLabRun.disabled = labRunning;
+    btnLabRun.textContent = labRunning ? 'Синтезирую…' : 'Озвучить пробу';
+  }
+
+  function pollLabPreview(id, pollToken, attempt) {
+    if (pollToken !== labPollToken) return;
+    api('/api/admin/voice-preview/' + encodeURIComponent(id))
+      .then(function (data) {
+        if (pollToken !== labPollToken) return;
+        var st = data && data.status;
+        if (st === 'done' && data.audioUrl) {
+          setLabRunning(false);
+          labStatus.textContent = 'Готово: ' + (data.voice || 'edge-tts');
+          labStatus.className = 'lab-status is-ok';
+          labAudio.src = audioUrl(data.audioUrl) + '?t=' + Date.now();
+          labResult.hidden = false;
+          labResultMeta.textContent = [data.voice || '', data.duration ? fmtDur(data.duration) : '', data.rate || '', data.pitch || '']
+            .filter(Boolean)
+            .join(' · ');
+          try {
+            var pr = labAudio.play();
+            if (pr && pr.catch) pr.catch(function () {});
+          } catch (e) {}
+          return;
+        }
+        if (st === 'error') {
+          setLabRunning(false);
+          labStatus.textContent = 'Ошибка синтеза: ' + (data.message || 'неизвестная ошибка');
+          labStatus.className = 'lab-status is-error';
+          return;
+        }
+        if (attempt >= 48) {
+          setLabRunning(false);
+          labStatus.textContent = 'Проба не пришла за 2 минуты. Проверьте workflow «Voice preview» в GitHub Actions и попробуйте ещё раз.';
+          labStatus.className = 'lab-status is-error';
+          return;
+        }
+        labStatus.textContent = st === 'running'
+          ? 'Синтезирую голос…'
+          : 'В очереди на синтез… (' + Math.max(0, Math.round((attempt + 1) * 2.5)) + ' с)';
+        labPollTimer = window.setTimeout(function () { pollLabPreview(id, pollToken, attempt + 1); }, 2500);
+      })
+      .catch(function (err) {
+        if (pollToken !== labPollToken) return;
+        if (err && err.status === 401) {
+          handleAuthError('Токен не подошёл. Войдите снова.');
+          setLabRunning(false);
+          return;
+        }
+        if (err && err.status === 404 && attempt >= 8) {
+          setLabRunning(false);
+          labStatus.textContent = 'Проба не найдена или истекла. Попробуйте ещё раз.';
+          labStatus.className = 'lab-status is-error';
+          return;
+        }
+        if (attempt >= 48) {
+          setLabRunning(false);
+          labStatus.textContent = 'Нет связи с сервером: ' + ((err && err.message) || 'сеть недоступна');
+          labStatus.className = 'lab-status is-error';
+          return;
+        }
+        labPollTimer = window.setTimeout(function () { pollLabPreview(id, pollToken, attempt + 1); }, 2500);
+      });
+  }
+
+  function runLabPreview() {
+    if (labRunning) return;
+    var mode = labMode.value === 'dialogue' ? 'dialogue' : 'single';
+    var text = labText.value.trim();
+    if (text.length < 5) {
+      toast('Введите текст пробы (минимум 5 знаков)', 'warn');
+      labText.focus();
+      return;
+    }
+    if (mode === 'dialogue') {
+      var lines = text.split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
+      if (lines.length < 2) {
+        toast('Для диалога нужно минимум две строки: реплика A и реплика B', 'warn');
+        labText.focus();
+        return;
+      }
+    }
+    stopLabPoll();
+    var pollToken = labPollToken;
+    setLabRunning(true);
+    labStatus.textContent = 'Отправляю пробу в GitHub Actions…';
+    labStatus.className = 'lab-status';
+    labResult.hidden = true;
+    api('/api/admin/voice-preview', {
+      method: 'POST',
+      body: {
+        mode: mode,
+        text: text,
+        voiceA: labVoiceA.value,
+        voiceB: labVoiceB.value,
+        rate: labRate.value,
+        pitch: labPitch.value,
+      },
+    })
+      .then(function (data) {
+        if (pollToken !== labPollToken) return;
+        labStatus.textContent = 'Проба запущена, обычно синтез занимает 20–60 секунд…';
+        pollLabPreview(data.id, pollToken, 0);
+      })
+      .catch(function (err) {
+        if (err && err.status === 401) {
+          handleAuthError('Токен не подошёл. Войдите снова.');
+          setLabRunning(false);
+          return;
+        }
+        if (pollToken !== labPollToken) return;
+        setLabRunning(false);
+        labStatus.textContent = (err && err.message) || 'Не удалось запустить пробу';
+        labStatus.className = 'lab-status is-error';
+        toast(labStatus.textContent, 'error');
+      });
   }
 
   function renderEvents() {
@@ -898,10 +1352,46 @@
   btnEmergency.addEventListener('click', onEmergency);
   btnSaveAnalysis.addEventListener('click', onSaveAnalysis);
 
+  // Listening room events.
+  listenTabArchive.addEventListener('click', function () { setListenView('archive'); });
+  listenTabUpcoming.addEventListener('click', function () { setListenView('upcoming'); });
+  btnListenArchiveRefresh.addEventListener('click', function () { loadArchive(true); });
+  listenKind.addEventListener('change', function () { loadArchive(true); });
+  listenPeriod.addEventListener('change', function () { loadArchive(true); });
+  listenQuery.addEventListener('input', function () {
+    if (listenQueryTimer) window.clearTimeout(listenQueryTimer);
+    listenQueryTimer = window.setTimeout(function () {
+      listenQueryTimer = 0;
+      if (listenView === 'archive') loadArchive(true);
+    }, 350);
+  });
+  btnArchiveMore.addEventListener('click', function () { loadArchive(false); });
+  btnUpcomingMore.addEventListener('click', function () {
+    upcomingScheduledShown += UPCOMING_PAGE;
+    renderUpcomingListening();
+  });
+  btnListenClose.addEventListener('click', closeListeningPlayer);
+  listenAudio.addEventListener('play', syncPlayButtons);
+  listenAudio.addEventListener('pause', syncPlayButtons);
+  listenAudio.addEventListener('ended', syncPlayButtons);
+  listenAudio.addEventListener('error', function () {
+    if (listenPlayer.hidden || !listenAudio.getAttribute('src')) return;
+    toast('Не удалось воспроизвести аудио капсулы — возможно, файл ещё не загружен в KV.', 'error');
+  });
+
+  // Voice lab events.
+  labMode.addEventListener('change', function () { updateLabModeUI(false); });
+  btnLabRun.addEventListener('click', runLabPreview);
+  labText.addEventListener('input', function () {
+    if (labText.value.length > 600) labText.value = labText.value.slice(0, 600);
+  });
+
+  updateLabModeUI(true);
   token = readStoredToken();
   if (token) {
     showApp();
     loadStatus({ silent: false });
+    loadArchive(true);
   } else {
     showLogin();
   }

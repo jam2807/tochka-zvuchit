@@ -17,6 +17,7 @@ import {
   readJson,
 } from './http.js';
 import {
+  HISTORY_WINDOW_SEC,
   STATION,
   assetsBase,
   buildNowResponse,
@@ -31,7 +32,7 @@ import {
 } from './store.js';
 import { manifestSummary, normalizeManifest } from './manifest.js';
 import { extractSpeech, parsePayload } from './schedule.js';
-import { DAYPARTS, SEGMENT_SEC, analysisSlotsFor, slotLabel } from './time.js';
+import { DAYPARTS, SEGMENT_SEC, analysisSlotsFor, slotKindFor, slotLabel } from './time.js';
 
 const VERSION = '1.0.0';
 const SEGMENT_LIMIT_INGEST = 6;
@@ -169,7 +170,11 @@ async function handleRequest(request, env, ctx) {
     }
   }
 
-  if (path.startsWith('/api/audio/capsule/') || path.startsWith('/api/audio/music/')) {
+  if (
+    path.startsWith('/api/audio/capsule/') ||
+    path.startsWith('/api/audio/music/') ||
+    path.startsWith('/api/audio/preview/')
+  ) {
     if (method !== 'GET' && method !== 'HEAD') return methodNotAllowed('GET, HEAD, OPTIONS');
     return handleKvAudio(request, env, path);
   }
@@ -226,6 +231,11 @@ async function handleRequest(request, env, ctx) {
     await requirePipeline(request, env);
     return handlePipelineReport(request, env);
   }
+  if (path === '/api/pipeline/voice-preview') {
+    if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
+    await requirePipeline(request, env);
+    return handlePipelineVoicePreview(request, env);
+  }
 
   // ---------- Admin API ----------
   if (path === '/api/admin/status') {
@@ -257,6 +267,22 @@ async function handleRequest(request, env, ctx) {
     if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
     await requireAdmin(request, env);
     return handleAdminAnalysisSettings(request, env);
+  }
+  if (path === '/api/admin/capsules') {
+    if (method !== 'GET') return methodNotAllowed('GET, OPTIONS');
+    await requireAdmin(request, env);
+    return handleAdminCapsules(request, env);
+  }
+  if (path === '/api/admin/voice-preview') {
+    if (method !== 'POST') return methodNotAllowed('POST, OPTIONS');
+    await requireAdmin(request, env);
+    return handleAdminVoicePreview(request, env);
+  }
+  const previewStatus = /^\/api\/admin\/voice-preview\/(pv_[a-z0-9]{8,24})$/.exec(path);
+  if (previewStatus) {
+    if (method !== 'GET') return methodNotAllowed('GET, OPTIONS');
+    await requireAdmin(request, env);
+    return handleAdminVoicePreviewStatus(request, env, previewStatus[1]);
   }
 
   return errorJson(404, 'not_found', 'Маршрут не найден');
@@ -304,10 +330,11 @@ function parseRange(header, size) {
 async function handleKvAudio(request, env, path) {
   const capsule = /^\/api\/audio\/capsule\/([A-Za-z0-9_-]{1,80})\.m4a$/.exec(path);
   const music = capsule ? null : /^\/api\/audio\/music\/([A-Za-z0-9][A-Za-z0-9_-]{0,80})\.m4a$/.exec(path);
-  const id = capsule ? capsule[1] : music ? music[1] : null;
+  const preview = capsule || music ? null : /^\/api\/audio\/preview\/(pv_[a-z0-9]{8,24})\.m4a$/.exec(path);
+  const id = capsule ? capsule[1] : music ? music[1] : preview ? preview[1] : null;
   if (!id) return errorJson(404, 'not_found', 'Аудио не найдено');
   if (!env.CAPSULES) return errorJson(503, 'kv_unavailable', 'Хранилище аудио не настроено');
-  const key = capsule ? `capsule:${id}` : `music:${id}`;
+  const key = capsule ? `capsule:${id}` : preview ? `preview:${id}:audio` : `music:${id}`;
   let buf;
   try {
     buf = await env.CAPSULES.get(key, 'arrayBuffer');
@@ -322,7 +349,7 @@ async function handleKvAudio(request, env, path) {
   const baseHeaders = corsHeaders({
     'Content-Type': 'audio/mp4',
     'Accept-Ranges': 'bytes',
-    'Cache-Control': 'public, max-age=31536000, immutable',
+    'Cache-Control': preview ? 'private, no-store' : 'public, max-age=31536000, immutable',
     'Cross-Origin-Resource-Policy': 'cross-origin',
     'X-Content-Type-Options': 'nosniff',
     'Content-Disposition': 'inline',
@@ -360,7 +387,8 @@ async function handleCredits(env) {
     updatedAt: manifest.updatedAt || null,
     licenses: {
       music: 'Только CC0 и CC BY (атрибуция указана у каждого трека)',
-      speech: 'Озвучка новостей: Silero TTS v5 (CC BY-NC 4.0), резервный движок Piper (CC0/CC BY голоса)',
+      speech:
+        'Озвучка: edge-tts (нейроголоса Microsoft, бесплатный неофициальный доступ) — основной движок; резерв: Silero TTS v5 (CC BY-NC 4.0) и Piper (CC0/CC BY голоса)',
       analysis: 'Разборы подготовлены с помощью ИИ по материалам портала tochka.by; ссылки на источники указаны в плеере и админке',
     },
     tracks: manifest.tracks.map((t) => ({
@@ -621,6 +649,356 @@ async function handleAdminAnalysisSettings(request, env) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Admin: прослушивание (архив + будущий эфир + запас) и голосовая лаборатория
+// ---------------------------------------------------------------------------
+
+function parseJsonArray(raw) {
+  try {
+    const value = JSON.parse(raw || '[]');
+    return Array.isArray(value) ? value : [];
+  } catch {
+    return [];
+  }
+}
+
+function capsuleViewFromRow(row) {
+  return {
+    id: row.id,
+    kind: row.kind,
+    title: row.title,
+    text: String(row.text || ''),
+    rubric: row.rubric || null,
+    voice: row.voice || null,
+    duration: Number(row.duration) || 0,
+    link: row.link || null,
+    sources: parseJsonArray(row.sources),
+    createdAt: Number(row.created_at) || 0,
+    publishedAt: row.published_at ? Number(row.published_at) : null,
+    active: Number(row.active) !== 0,
+    audioUrl: `/api/audio/capsule/${encodeURIComponent(row.id)}.m4a`,
+  };
+}
+
+function matchesCapsuleFilters(capsule, kindFilter, q) {
+  if (kindFilter && capsule.kind !== kindFilter) return false;
+  if (!q) return true;
+  const hay = `${capsule.title || ''}\n${capsule.text || ''}\n${capsule.rubric || ''}`.toLowerCase();
+  return hay.includes(q);
+}
+
+function estimateWaitingSlots(waiting, fromStart, settings) {
+  const slots = analysisSlotsFor(settings);
+  const need = new Map();
+  for (const row of waiting) need.set(row.kind, (need.get(row.kind) || 0) + 1);
+  const next = new Map();
+  for (const [kind, count] of need) {
+    const list = [];
+    const limit = fromStart + 7 * 86400;
+    for (let s = fromStart; s < limit && list.length < count; s += SEGMENT_SEC) {
+      if (slotKindFor(s, slots) === kind) list.push(s);
+    }
+    next.set(kind, list);
+  }
+  const used = new Map();
+  return waiting.map((row) => {
+    const idx = used.get(row.kind) || 0;
+    used.set(row.kind, idx + 1);
+    const list = next.get(row.kind) || [];
+    return list[idx] || null;
+  });
+}
+
+async function handleAdminCapsules(request, env) {
+  const url = new URL(request.url);
+  const view = url.searchParams.get('view') === 'upcoming' ? 'upcoming' : 'archive';
+  const kindParam = url.searchParams.get('kind') || '';
+  const kindFilter = ['main', 'digest', 'analysis'].includes(kindParam) ? kindParam : '';
+  const q = cleanString(url.searchParams.get('q'), 80).toLowerCase();
+  const now = nowSec();
+  const db = env.DB;
+
+  const [capsRes, segRes, settings] = await Promise.all([
+    db
+      .prepare(
+        `SELECT id, kind, title, text, rubric, voice, duration, link, sources, created_at, published_at, active
+         FROM capsules ORDER BY created_at DESC, id DESC`,
+      )
+      .all(),
+    db
+      .prepare(
+        `SELECT id, starts_at, ends_at, kind, payload FROM segments
+         WHERE kind = 'regular' AND ends_at >= ? ORDER BY starts_at ASC`,
+      )
+      .bind(now - HISTORY_WINDOW_SEC)
+      .all(),
+    getSettings(db),
+  ]);
+  const rows = capsRes.results || [];
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const airInfo = new Map(); // capsuleId -> { lastAiredAt, lastAiredEndsAt }
+  const future = [];
+  const futureAtMap = new Map();
+  let horizonEnd = now;
+
+  for (const seg of segRes.results || []) {
+    const startsAt = Number(seg.starts_at);
+    const endsAt = Number(seg.ends_at);
+    const payload = parsePayload(seg.payload) || {};
+    const items = Array.isArray(payload.items) ? payload.items : [];
+    const speech = items.filter((it) => it && it.kind === 'speech' && it.capsuleId);
+    if (startsAt <= now) {
+      for (const it of speech) {
+        const prev = airInfo.get(it.capsuleId) || {};
+        if (!prev.lastAiredAt || startsAt > prev.lastAiredAt) {
+          prev.lastAiredAt = startsAt;
+          prev.lastAiredEndsAt = endsAt;
+        }
+        airInfo.set(it.capsuleId, prev);
+      }
+    } else {
+      if (endsAt > horizonEnd) horizonEnd = endsAt;
+      for (const it of speech) {
+        future.push({ it, startsAt, endsAt, slot: payload.slot || null, daypart: payload.daypart || null });
+        if (!futureAtMap.has(it.capsuleId) || startsAt < futureAtMap.get(it.capsuleId)) {
+          futureAtMap.set(it.capsuleId, startsAt);
+        }
+      }
+    }
+  }
+  const scheduledIds = new Set(futureAtMap.keys());
+
+  if (view === 'archive') {
+    const periodParam = url.searchParams.get('period') || 'all';
+    const periodSec = periodParam === '24' ? 86400 : periodParam === '72' ? 3 * 86400 : 0;
+    const limitParam = url.searchParams.get('limit');
+    const limitRaw = limitParam != null && limitParam !== '' ? Number(limitParam) : NaN;
+    const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(50, Math.floor(limitRaw))) : 20;
+    const offsetParam = url.searchParams.get('offset');
+    const offsetRaw = offsetParam != null && offsetParam !== '' ? Number(offsetParam) : 0;
+    const offset = Number.isFinite(offsetRaw) ? Math.max(0, Math.floor(offsetRaw)) : 0;
+    const filtered = [];
+    for (const row of rows) {
+      const base = capsuleViewFromRow(row);
+      if (!matchesCapsuleFilters(base, kindFilter, q)) continue;
+      const air = airInfo.get(row.id) || {};
+      const airedAt = air.lastAiredAt || null;
+      const live = Boolean(airedAt && air.lastAiredEndsAt && now >= airedAt && now < air.lastAiredEndsAt);
+      const when = airedAt || base.createdAt;
+      if (periodSec && when < now - periodSec) continue;
+      const status = live
+        ? 'live'
+        : airedAt
+          ? 'aired'
+          : scheduledIds.has(row.id)
+            ? 'queued'
+            : base.active
+              ? 'waiting'
+              : 'archived';
+      filtered.push({
+        ...base,
+        status,
+        live,
+        airedAt,
+        futureAt: scheduledIds.has(row.id) ? futureAtMap.get(row.id) || null : null,
+      });
+    }
+    const items = filtered.slice(offset, offset + limit);
+    return json({
+      ok: true,
+      view,
+      now,
+      total: filtered.length,
+      offset,
+      limit,
+      hasMore: offset + items.length < filtered.length,
+      items,
+    });
+  }
+
+  const scheduled = [];
+  for (const f of future) {
+    const row = byId.get(f.it.capsuleId);
+    if (!row) continue;
+    const base = capsuleViewFromRow(row);
+    if (!matchesCapsuleFilters(base, kindFilter, q)) continue;
+    scheduled.push({
+      ...base,
+      status: 'queued',
+      startsAt: f.startsAt,
+      endsAt: f.endsAt,
+      estimatedAt: f.startsAt,
+      slot: f.slot,
+      slotLabel: f.slot ? slotLabel(f.slot) : 'Речь',
+      daypart: f.daypart,
+      daypartTitle: f.daypart ? DAYPARTS[f.daypart]?.title || null : null,
+    });
+  }
+
+  // Весь активный запас капсул, не попавших в собранное расписание.
+  const allWaiting = rows
+    .filter((row) => Number(row.active) !== 0 && !scheduledIds.has(row.id))
+    .map((row) => capsuleViewFromRow(row))
+    .sort((a, b) => b.createdAt - a.createdAt || String(b.id).localeCompare(String(a.id)));
+  let gridStart = Math.ceil(horizonEnd / SEGMENT_SEC) * SEGMENT_SEC;
+  if (gridStart <= now) gridStart = (Math.floor(now / SEGMENT_SEC) + 1) * SEGMENT_SEC;
+  const estimates = estimateWaitingSlots(allWaiting, gridStart, settings);
+  const waiting = allWaiting
+    .map((c, i) => ({
+      ...c,
+      status: 'waiting',
+      position: i + 1,
+      estimatedAt: estimates[i] || null,
+    }))
+    .filter((c) => matchesCapsuleFilters(c, kindFilter, q));
+
+  return json({
+    ok: true,
+    view,
+    now,
+    scheduled,
+    scheduledTotal: scheduled.length,
+    waiting,
+    waitingTotal: waiting.length,
+    queueTotal: allWaiting.length,
+    horizonEnd: horizonEnd > now ? horizonEnd : null,
+  });
+}
+
+const VOICE_PREVIEW_VOICES = [
+  'ru-RU-DmitryNeural',
+  'en-US-AvaMultilingualNeural',
+  'ru-RU-SvetlanaNeural',
+  'en-US-AndrewMultilingualNeural',
+];
+const PREVIEW_ID_RE = /^pv_[a-z0-9]{8,24}$/;
+const PREVIEW_TTL_SEC = 3600;
+const PREVIEW_MAX_CHARS = 600;
+const PREVIEW_MAX_TURNS = 6;
+
+function normalizeVoiceAdjust(value, unit, fallback) {
+  const s = String(value ?? '').trim().replace(/\s+/g, '');
+  if (!s) return fallback;
+  const m = /^([+-]?\d{1,2})(%|Hz)?$/i.exec(s);
+  if (!m) return null;
+  const suffix = m[2] || unit;
+  if (suffix.toLowerCase() !== unit.toLowerCase()) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || Math.abs(n) > 30) return null;
+  return `${n >= 0 ? '+' : '-'}${Math.abs(n)}${unit}`;
+}
+
+function buildVoicePreviewRequest(body) {
+  const mode = body.mode === 'dialogue' ? 'dialogue' : body.mode === 'single' ? 'single' : null;
+  if (!mode) throw new HttpError(400, 'invalid_request', 'mode должен быть single или dialogue');
+  const voiceA = cleanString(body.voiceA, 60) || VOICE_PREVIEW_VOICES[0];
+  const voiceB = cleanString(body.voiceB, 60) || VOICE_PREVIEW_VOICES[1];
+  if (!VOICE_PREVIEW_VOICES.includes(voiceA) || !VOICE_PREVIEW_VOICES.includes(voiceB)) {
+    throw new HttpError(400, 'invalid_voice', 'Недопустимый голос для пробы');
+  }
+  const rate = normalizeVoiceAdjust(body.rate, '%', '-4%');
+  if (rate === null) throw new HttpError(400, 'invalid_request', 'rate должен быть вида -4%');
+  const pitch = normalizeVoiceAdjust(body.pitch, 'Hz', '-3Hz');
+  if (pitch === null) throw new HttpError(400, 'invalid_request', 'pitch должен быть вида -3Hz');
+  const raw = String(body.text ?? '').replace(/\r\n?/g, '\n').trim();
+  if (!raw) throw new HttpError(400, 'invalid_request', 'Введите текст пробы');
+  if (raw.length > 4000) throw new HttpError(400, 'invalid_request', 'Слишком длинный текст пробы');
+
+  if (mode === 'single') {
+    const text = raw.replace(/\s+/g, ' ').trim();
+    if (text.length < 5) throw new HttpError(400, 'invalid_request', 'Текст пробы слишком короткий');
+    if (text.length > PREVIEW_MAX_CHARS) {
+      throw new HttpError(400, 'invalid_request', `Текст пробы длиннее ${PREVIEW_MAX_CHARS} знаков`);
+    }
+    return { mode, voiceA, voiceB, rate, pitch, payload: { text } };
+  }
+
+  const lines = raw
+    .split('\n')
+    .map((x) => x.trim())
+    .filter(Boolean);
+  if (lines.length < 2) throw new HttpError(400, 'invalid_request', 'Для диалога нужно минимум две строки: реплика A и реплика B');
+  if (lines.length > PREVIEW_MAX_TURNS) {
+    throw new HttpError(400, 'invalid_request', `Для диалога не больше ${PREVIEW_MAX_TURNS} реплик`);
+  }
+  const turns = [];
+  const roles = new Set();
+  let total = 0;
+  lines.forEach((line, idx) => {
+    let role = idx % 2 === 0 ? 'A' : 'B';
+    let text = line;
+    const m = /^([ABab])\s*[:—-]\s*(.+)$/.exec(line);
+    if (m) {
+      role = m[1].toUpperCase();
+      text = m[2].trim();
+    }
+    text = text.replace(/\s+/g, ' ').trim();
+    if (text.length < 2) throw new HttpError(400, 'invalid_request', `Реплика ${idx + 1} слишком короткая`);
+    if (text.length > 300) throw new HttpError(400, 'invalid_request', `Реплика ${idx + 1} длиннее 300 знаков`);
+    total += text.length;
+    turns.push({ speaker: role, text });
+    roles.add(role);
+  });
+  if (total > PREVIEW_MAX_CHARS) throw new HttpError(400, 'invalid_request', `Текст пробы длиннее ${PREVIEW_MAX_CHARS} знаков`);
+  if (roles.size < 2) throw new HttpError(400, 'invalid_request', 'В диалоге должны быть реплики A и B');
+  return { mode, voiceA, voiceB, rate, pitch, payload: { turns } };
+}
+
+async function handleAdminVoicePreview(request, env) {
+  if (!env.CAPSULES) throw new HttpError(503, 'kv_unavailable', 'Хранилище проб не настроено');
+  const body = await readJson(request, 16 * 1024);
+  const req = buildVoicePreviewRequest(body);
+  const id = randomId('pv_');
+  const now = nowSec();
+  const record = {
+    id,
+    status: 'queued',
+    createdAt: now,
+    mode: req.mode,
+    voiceA: req.voiceA,
+    voiceB: req.mode === 'dialogue' ? req.voiceB : null,
+    rate: req.rate,
+    pitch: req.pitch,
+  };
+  await env.CAPSULES.put(`preview:${id}`, JSON.stringify(record), { expirationTtl: PREVIEW_TTL_SEC });
+  const result = await dispatchWorkflow(env, 'voice-preview.yml', {
+    preview_id: id,
+    mode: req.mode,
+    payload: JSON.stringify(req.payload),
+    voice_a: req.voiceA,
+    voice_b: req.voiceB,
+    rate: req.rate,
+    pitch: req.pitch,
+  });
+  if (!result.ok) {
+    try {
+      await env.CAPSULES.delete(`preview:${id}`);
+    } catch {
+      // ignore cleanup failure
+    }
+    const msg = result.message || (result.skipped ? 'GitHub Actions не настроен' : 'GitHub отклонил запуск');
+    throw new HttpError(result.skipped ? 503 : 502, 'dispatch_failed', `Не удалось запустить синтез пробы: ${msg}`);
+  }
+  return json({ ok: true, id, status: 'queued', record }, 202);
+}
+
+async function handleAdminVoicePreviewStatus(request, env, id) {
+  if (!env.CAPSULES) throw new HttpError(503, 'kv_unavailable', 'Хранилище проб не настроено');
+  let rec = null;
+  try {
+    rec = await env.CAPSULES.get(`preview:${id}`, 'json');
+  } catch {
+    rec = null;
+  }
+  if (!rec || typeof rec !== 'object') throw new HttpError(404, 'not_found', 'Проба не найдена или уже истекла');
+  return json({
+    ok: true,
+    ...rec,
+    id,
+    audioUrl: rec.status === 'done' ? `/api/audio/preview/${id}.m4a` : null,
+  });
+}
+
 function summaryOfSegmentRow(row) {
   const payload = parsePayload(row.payload) || {};
   const items = Array.isArray(payload.items) ? payload.items : [];
@@ -860,6 +1238,15 @@ function cleanString(value, maxLen) {
   return String(value).replace(/\s+/g, ' ').trim().slice(0, maxLen);
 }
 
+function cleanMultiline(value, maxLen) {
+  if (value == null) return '';
+  const lines = String(value)
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/\s+/g, ' ').trim());
+  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim().slice(0, maxLen);
+}
+
 function safeHttpUrl(value) {
   if (typeof value !== 'string' || !value.trim()) return null;
   try {
@@ -930,7 +1317,7 @@ async function handlePipelineIngest(request, env) {
     const kind = c.kind === 'digest' ? 'digest' : c.kind === 'main' ? 'main' : c.kind === 'analysis' ? 'analysis' : null;
     if (!kind) throw new HttpError(400, 'invalid_capsule', 'kind должен быть digest, main или analysis');
     const title = cleanString(c.title, 240);
-    const text = cleanString(c.text, 5000);
+    const text = cleanMultiline(c.text, 6000);
     if (!title || text.length < 10) throw new HttpError(400, 'invalid_capsule', 'Нужны title и text капсулы');
     const duration = Number(c.duration);
     if (!Number.isFinite(duration) || duration < 10 || duration > 180) {
@@ -939,7 +1326,8 @@ async function handlePipelineIngest(request, env) {
     const bytes = decodeBase64Audio(c.audioBase64);
     const id = CAPSULE_ID_RE.test(String(c.id || '')) ? String(c.id) : `cap_${kind}_${randomId()}`;
     const rubric = cleanString(c.rubric, 60) || null;
-    const voice = cleanString(c.voice, 40) || null;
+    // Голос диалога edge-tts длиннее 40 знаков: "edge:ru-RU-...+edge:en-US-...".
+    const voice = cleanString(c.voice, 120) || null;
     const link = safeHttpUrl(c.link);
     const publishedAt = Number.isFinite(Number(c.publishedAt)) && Number(c.publishedAt) > 0 ? Math.floor(Number(c.publishedAt)) : now;
 
@@ -1203,6 +1591,58 @@ async function handlePipelineMusicUpload(request, env) {
     now,
   );
   return json({ ok: true, id, file, bytes: bytes.byteLength, duration });
+}
+
+async function handlePipelineVoicePreview(request, env) {
+  if (!env.CAPSULES) throw new HttpError(503, 'kv_unavailable', 'Хранилище проб не настроено');
+  const body = await readJson(request, 6 * 1024 * 1024);
+  const id = String(body.id || '').trim();
+  if (!PREVIEW_ID_RE.test(id)) throw new HttpError(400, 'invalid_request', 'Некорректный id пробы');
+  const status = body.status === 'done' ? 'done' : body.status === 'error' ? 'error' : null;
+  if (!status) throw new HttpError(400, 'invalid_request', 'status должен быть done или error');
+  const now = nowSec();
+  let rec = null;
+  try {
+    rec = await env.CAPSULES.get(`preview:${id}`, 'json');
+  } catch {
+    rec = null;
+  }
+  const base = rec && typeof rec === 'object' ? rec : { id, createdAt: now };
+
+  if (status === 'error') {
+    const update = {
+      ...base,
+      id,
+      status: 'error',
+      message: cleanString(body.message, 300) || 'Не удалось синтезировать пробу',
+      completedAt: now,
+    };
+    await env.CAPSULES.put(`preview:${id}`, JSON.stringify(update), { expirationTtl: PREVIEW_TTL_SEC });
+    return json({ ok: true, id, status: 'error' });
+  }
+
+  const bytes = decodeAudioBase64(body.audioBase64, { minBytes: 1200, maxBytes: 2_500_000, label: 'пробы' });
+  const durationRaw = Number(body.duration);
+  const duration = Number.isFinite(durationRaw) && durationRaw > 0 ? Math.round(durationRaw * 1000) / 1000 : null;
+  await env.CAPSULES.put(`preview:${id}:audio`, bytes, {
+    metadata: { contentType: 'audio/mp4', duration },
+    expirationTtl: PREVIEW_TTL_SEC,
+  });
+  const update = {
+    ...base,
+    id,
+    status: 'done',
+    completedAt: now,
+    duration,
+    voice: cleanString(body.voice, 120) || null,
+    engine: cleanString(body.engine, 20) || null,
+    mode: body.mode === 'dialogue' ? 'dialogue' : base.mode || 'single',
+    rate: normalizeVoiceAdjust(body.rate, '%', base.rate || '-4%') || base.rate || null,
+    pitch: normalizeVoiceAdjust(body.pitch, 'Hz', base.pitch || '-3Hz') || base.pitch || null,
+    message: null,
+  };
+  await env.CAPSULES.put(`preview:${id}`, JSON.stringify(update), { expirationTtl: PREVIEW_TTL_SEC });
+  return json({ ok: true, id, status: 'done', duration });
 }
 
 async function handlePipelineReport(request, env) {
