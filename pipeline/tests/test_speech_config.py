@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
+import io
 import json
 import sys
+import tarfile
 import tempfile
 import unittest
 import wave
@@ -10,6 +12,66 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from pipeline import speech
+
+
+def _tar_bytes(entries: list[tuple[str, str, bytes | str]]) -> bytes:
+    """entries: (name, kind, payload_or_linkname); kind = file|symlink|hardlink."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for name, kind, payload in entries:
+            info = tarfile.TarInfo(name)
+            if kind == "file":
+                data = payload if isinstance(payload, bytes) else payload.encode("utf-8")
+                info.size = len(data)
+                info.mode = 0o755
+                tf.addfile(info, io.BytesIO(data))
+            else:
+                info.type = tarfile.SYMTYPE if kind == "symlink" else tarfile.LNKTYPE
+                info.linkname = str(payload)
+                tf.addfile(info)
+    return buf.getvalue()
+
+
+class TarExtractionTests(unittest.TestCase):
+    def _extract(self, data: bytes, tmp: str) -> Path:
+        archive = Path(tmp) / "a.tar.gz"
+        archive.write_bytes(data)
+        dest = Path(tmp) / "out"
+        dest.mkdir()
+        speech._safe_extract_tar(archive, dest)
+        return dest
+
+    def test_allows_relative_symlink_inside_archive(self):
+        data = _tar_bytes(
+            [
+                ("piper/libreal.so.1", "file", b"library-bytes"),
+                ("piper/libreal.so", "symlink", "libreal.so.1"),
+                ("piper/piper", "file", b"#!/bin/sh\n"),
+            ]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = self._extract(data, tmp)
+            link = dest / "piper" / "libreal.so"
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(link.read_bytes(), b"library-bytes")
+            self.assertTrue((dest / "piper" / "piper").is_file())
+
+    def test_rejects_symlink_escape(self):
+        for link in ("../outside", "/etc/passwd", "../../outside"):
+            data = _tar_bytes([("lib.so", "symlink", link)])
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(speech.SpeechError, msg=link):
+                    self._extract(data, tmp)
+
+    def test_rejects_path_traversal_and_hardlink_escape(self):
+        data = _tar_bytes([("../evil.txt", "file", b"x")])
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(speech.SpeechError):
+                self._extract(data, tmp)
+        data2 = _tar_bytes([("piper/hl", "hardlink", "../secret")])
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(speech.SpeechError):
+                self._extract(data2, tmp)
 
 
 class VoiceConfigTests(unittest.TestCase):

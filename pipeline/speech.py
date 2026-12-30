@@ -88,17 +88,48 @@ def _download_file(url: str, dest: Path, *, min_size: int = 1024, timeout: float
 
 
 def _safe_extract_tar(archive: Path, dest: Path) -> None:
+    """Распаковка tar.gz с проверкой путей и ссылок.
+
+    В официальном Linux-архиве Piper есть относительные симлинки библиотек
+    (libpiper_phonemize.so -> libpiper_phonemize.so.1 -> ...). Их нужно
+    сохранить, но запретить абсолютные ссылки, выход за пределы каталога и
+    специальные файлы.
+    """
     dest_resolved = dest.resolve()
+
+    def _inside(path_str: str) -> bool:
+        p = Path(os.path.normpath(path_str))
+        try:
+            p.relative_to(dest_resolved)
+            return p != dest_resolved
+        except ValueError:
+            return False
+
     with tarfile.open(archive, "r:gz") as tf:
-        members = []
-        for member in tf.getmembers():
-            target = (dest / member.name).resolve()
-            if not str(target).startswith(str(dest_resolved) + os.sep) and target != dest_resolved:
+        all_members = tf.getmembers()
+        for member in all_members:
+            target = os.path.normpath(os.path.join(str(dest_resolved), member.name))
+            if not _inside(target):
                 raise SpeechError("Архив Piper содержит подозрительный путь")
-            if member.issym() or member.islnk():
-                raise SpeechError("Архив Piper содержит ссылку — распаковка отменена")
-            members.append(member)
-        tf.extractall(dest, members=members)
+            if member.ischr() or member.isblk() or member.isfifo() or member.isdev():
+                raise SpeechError("Архив Piper содержит специальный файл — распаковка отменена")
+            if member.issym():
+                link = member.linkname or ""
+                if not link or os.path.isabs(link):
+                    raise SpeechError("Архив Piper содержит абсолютную ссылку — распаковка отменена")
+                link_target = os.path.normpath(os.path.join(os.path.dirname(target), link))
+                if not _inside(link_target):
+                    raise SpeechError("Архив Piper содержит ссылку за пределы каталога — распаковка отменена")
+            elif member.islnk():
+                link = member.linkname or ""
+                link_target = os.path.normpath(os.path.join(str(dest_resolved), link))
+                if not link or os.path.isabs(link) or not _inside(link_target):
+                    raise SpeechError("Архив Piper содержит жёсткую ссылку за пределы каталога")
+        try:
+            tf.extractall(dest, members=all_members, filter="tar")
+        except TypeError:
+            # Python < 3.12 не знает параметр filter; проверки уже выполнены выше.
+            tf.extractall(dest, members=all_members)
 
 
 def _safe_extract_zip(archive: Path, dest: Path) -> None:
