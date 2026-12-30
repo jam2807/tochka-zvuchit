@@ -1,7 +1,8 @@
 # Новостной и аналитический конвейеры (python -m pipeline.news / pipeline.analysis).
-# TTS: Silero (torch CPU + silero), резервный Piper скачивается отдельно.
+# TTS: Silero v5_ru (torch CPU ставится отдельным шагом workflow, модель кэшируется
+# в .pipeline-cache/silero), резервный Piper скачивается отдельно.
 # ffmpeg/ffprobe берутся из окружения runner.
 certifi>=2024.2.2
 numpy>=1.26
+scipy>=1.11
 omegaconf>=2.3
-silero==0.5.5

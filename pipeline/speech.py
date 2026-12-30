@@ -368,22 +368,31 @@ def _resolve_silero_voice(voice: str | None = None, *, role: str | None = None) 
     return candidate if candidate in SILERO_SPEAKERS else SILERO_DEFAULT_VOICE
 
 
+SILERO_MODEL_URL = "https://models.silero.ai/models/tts/ru/v5_ru.pt"
+
+
 def _load_silero_model():
-    """Лениво загружает Silero v5_ru. При отсутствии torch/silero — SpeechError."""
+    """Лениво загружает Silero v5_ru из кэша .pipeline-cache (без пакета silero)."""
     if "model" in _SILERO_MODEL_CACHE:
         return _SILERO_MODEL_CACHE["model"]
     try:
         import torch  # type: ignore
-        from silero import silero_tts  # type: ignore
     except Exception as exc:  # noqa: BLE001
-        raise SpeechError(f"Silero недоступен: {type(exc).__name__}: {str(exc)[:160]}") from None
+        raise SpeechError(f"Silero недоступен (нет torch): {type(exc).__name__}: {str(exc)[:160]}") from None
     try:
         try:
             threads = max(1, min(4, os.cpu_count() or 2))
             torch.set_num_threads(threads)
         except Exception:
             pass
-        model, _ = silero_tts(language="ru", speaker="v5_ru")
+        model_dir = config.cache_dir() / "silero"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        model_path = model_dir / "v5_ru.pt"
+        if not model_path.is_file() or model_path.stat().st_size < 1_000_000:
+            _log("Скачиваю модель Silero v5_ru (~100 МБ)…")
+            torch.hub.download_url_to_file(SILERO_MODEL_URL, str(model_path), progress=False)
+        imp = torch.package.PackageImporter(str(model_path))
+        model = imp.load_pickle("tts_models", "model")
         _SILERO_MODEL_CACHE["model"] = model
         return model
     except Exception as exc:  # noqa: BLE001

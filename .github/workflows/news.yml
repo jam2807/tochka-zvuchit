@@ -76,9 +76,9 @@ jobs:
           path: |
             .pipeline-cache/piper-linux
             .pipeline-cache/voices
+            .pipeline-cache/silero
             ~/.cache/torch
-            ~/.cache/silero
-          key: tz-tts-${{ runner.os }}-silero-v5ru-piper-v2
+          key: tz-tts-${{ runner.os }}-silero-v5ru-piper-v3
 
       - name: Install CPU PyTorch
         shell: bash

@@ -1,69 +1,92 @@
 # Точка Звучит
 
-**Портал, который звучит.** Автоматическое онлайн-радио для [tochka.by](https://tochka.by/): новости портала и инструментальная музыка, сгенерированная нейросетью ACE-Step 1.5. Круглосуточно, полностью на русском, без бюджета и без изменений в Битриксе или на сайте портала — только встраиваемый HTML-виджет.
+**Портал, который звучит.** Автоматическое онлайн-радио для [tochka.by](https://tochka.by/): свежие новости каждые 10 минут, «Разбор» по материалам портала (ИИ-диалог двух ведущих или монолог) и лицензионная музыка из каталога Jamendo. Круглосуточно, без бюджета и без изменений в Битриксе или на сайте портала — только встраиваемый HTML-виджет.
 
 - Публичный плеер: `https://tochka-zvuchit.jam85.workers.dev/`
+- Музыка и лицензии: `https://tochka-zvuchit.jam85.workers.dev/credits.html`
 - Пульт редакции: `https://tochka-zvuchit.jam85.workers.dev/admin/`
 - API и статика: один Cloudflare Worker `tochka-zvuchit` (D1 + KV + Workers Static Assets)
 
-> Почему не `pages.dev`: домены `*.pages.dev` заблокированы в Беларуси (МТС отдаёт заглушку «Доступ к ресурсу ограничен», HTTP 451). Поэтому сайт, виджет, аудио и API живут на `workers.dev`, который в Беларуси открывается. При появлении своего домена Worker можно перенести на него без изменения кода.
+> Почему не `pages.dev`: домены `*.pages.dev` заблокированы в Беларуси (МТС отдаёт HTTP 451 «Доступ к ресурсу ограничен»). Сайт, виджет, аудио и API живут на `workers.dev`, который в Беларуси открывается.
 
 ---
 
 ## Как это устроено
 
 ```
-tochka.by/articles/rss/
+tochka.by/articles/rss/  +  страницы статей
         │  каждые 10 минут (GitHub Actions: news.yml)
         ▼
-белый список рубрик → стоп-слова → дедупликация → шаблонный текст
+белый список рубрик → стоп-слова → дедупликация → полный лид со страницы статьи
         │
         ▼
-Piper TTS (dmitri, запасной denis) → ffmpeg: голос + тихая подложка → AAC 64k моно
-        │  POST /api/pipeline/ingest → KV (аудио) + D1 (метаданные, seen)
+заголовок + первое предложение + «Подробнее — на портале Точка.бай.»
+        │  Silero TTS v5_ru (Piper — резерв) → ffmpeg: голос + тихая подложка → AAC 64k моно
         ▼
-POST /api/pipeline/rebuild → Worker пересобирает будущие 10-минутные отрезки
+POST /api/pipeline/ingest → KV (аудио) + D1 (метаданные, seen)
 
-ACE-Step 1.5 на Hugging Face Space
-        │  раз в сутки (GitHub Actions: music.yml)
+GitHub Actions: analysis.yml (каждые 30 минут, cooldown 25/55 минут)
+        │  свежие статьи → LLM (GitHub Models / Gemini / OpenRouter) → строгая проверка →
+        │  Silero TTS: два голоса для диалога или один для монолога → ffmpeg
         ▼
-FLAC → ffmpeg: loudnorm −16 LUFS → AAC 96k стерео → коммит в репозиторий (резервная копия)
-        │  python -m pipeline.music publish
+POST /api/pipeline/ingest (kind=analysis) → KV + D1
+
+Jamendo API
+        │  GitHub Actions: music.yml (ежедневно; первичное наполнение — пакетами)
         ▼
-POST /api/pipeline/music/upload → KV Worker (аудио трека)
-POST /api/pipeline/music       → D1 (манифест) + пересборка расписания
+CC0 / CC-BY, audiodownload_allowed → mp3 → ffmpeg loudnorm −16 LUFS → AAC 96k стерео → QA
+        ▼
+POST /api/pipeline/music/upload → KV (аудио; в Git не коммитится)
+POST /api/pipeline/music → D1 (манифест с атрибуцией) + пересборка расписания
 ```
 
-Worker (`worker/`) хранит состояние в D1, аудио новостных капсул и музыку — в KV. Статику сайта (HTML, `embed.js`, админка, джингл, fallback-петля) Worker отдаёт через биндинг `ASSETS` из каталога `public/`. Плеер раз в минуту запрашивает `/api/now`, получает текущий 10-минутный отрезок и играет его по секундам серверного времени. Уже начатый отрезок неизменен, свежие новости попадают в следующие окна; при сбое всегда остаётся музыкальная подложка.
+Worker (`worker/`) хранит состояние в D1, аудио капсул и музыку — в KV. Статику сайта (HTML, `embed.js`, админка, `credits.html`, джингл, fallback-петля) Worker отдаёт через биндинг `ASSETS` из `public/`. Плеер раз в минуту запрашивает `/api/now`, получает текущий 10-минутный отрезок и играет его по секундам серверного времени. Уже начатый отрезок неизменен, свежие новости, разборы и музыка попадают в следующие.
 
 ### Сетка вещания
 
-Цикл 30 минут, время — минское (UTC+3 круглый год):
+Каждый 10-минутный отрезок начинается с речи; время — минское (UTC+3 круглый год):
 
-| Минуты | Что звучит |
+| Минуты | Что звучит по умолчанию |
 |---|---|
-| `:00`, `:30` | дайджест (до 4 материалов, приоритет разнообразию рубрик) + музыка |
-| `:10`, `:40` | главная тема (самый свежий новый материал) + музыка |
-| `:20`, `:50` | только музыка |
+| `:00`, `:30` | дайджест: 3 материала, у каждого заголовок + первое предложение, одна концовка |
+| `:10`, `:20`, `:50` | главная тема: короткая (заголовок + первое предложение) или расширенная (2–3 предложения лида) |
+| `:40` | «Разбор» (ИИ): диалог двух ведущих; если разбора нет или он не прошёл проверку — обычная главная тема |
 
-Части суток (совпадают в Worker и конвейере):
+Настройки «Разбора» меняются в пульте редакции (`POST /api/admin/analysis`):
+- формат: `dialogue` (по умолчанию) или `monologue`;
+- частота: `hourly` — 1 раз в час в `:40` (по умолчанию), `twice` — 2 раза в час в `:20` и `:50`, `off` — выключен.
 
-| Часть суток | Время (Минск) | Настроение | BPM |
-|---|---|---|---|
-| `morning` | 07:00–10:00 | бодрое утро | 112–122 |
-| `day` | 10:00–17:00 | ровный день | 98–112 |
-| `evening` | 17:00–20:00 | вечерний драйв | 116–124 |
-| `attention` | 20:00–23:00 | точка внимания, спокойнее | 86–102 |
-| `night` | 23:00–07:00 | ночная волна | 72–94 |
+Если разбор выключен или отсутствует, слот всегда заполняется главной темой — новости на каждом рубеже не прерываются. Повторы разрешены: капсулы выбираются по least-recently-used, одинаковые подряд и одна тема в соседних блоках исключаются, пока есть альтернативы.
+
+### Тексты новостей и «Разбор»
+
+- Новости: только заголовок + первое предложение лида + `Подробнее — на портале Точка.бай.`. Никаких вступлений, рубрик и анонсов.
+- Лид берётся с страницы статьи `tochka.by` (первый содержательный абзац, до 2–3 предложений); если страница недоступна — из RSS. `robots.txt` портала разрешает чтение статей.
+- Расширенная главная тема использует 2–3 предложения лида; дайджест — по одному первому предложению на материал. Без LLM.
+- «Разбор»: 2–4 свежие статьи, тексты первых абзацев со страниц. LLM получает только эти источники и обязан писать по-русски, без внешних фактов, приветствий, URL и markdown. Ответ — строгий JSON: заголовок, реплики A/B, номера использованных источников. Валидатор проверяет объём, роли, русский язык, запрещённые вступления, формат и **все числа** (каждое число сценария должно встречаться в источниках). При ошибке — одна повторная попытка, затем разбор пропускается. Пометка «подготовлен с помощью ИИ» есть в плеере, админке и на странице «Музыка и лицензии».
+- LLM-провайдер: по умолчанию **GitHub Models** через встроенный `GITHUB_TOKEN` (`permissions: models: read`), без отдельных ключей. Заменяется переменными `LLM_PROVIDER=gemini|openrouter` и `LLM_MODEL` + секретами `GEMINI_API_KEY` / `OPENROUTER_API_KEY`.
 
 ### Редакционная политика
 
 - Только белый список рубрик: `economics/Деньги`, `technology/Техника`, `drive/Драйв`, `sport/Спорт`, `turizm/Туризм`, `dacha/Дача`, `weekend/Уик-энд`, `lifestyle/Лайфстайл`, `life/Жизнь`.
-- Полностью исключаются здоровье/медицина, астрология, политика/власть, происшествия/криминал, реклама и партнёрские материалы, а также материалы со стоп-словами (трагедии, смерть, ДТП, суды, знаменитости и т.п.) — даже в разрешённой рубрике.
-- Никакой LLM-переписки: только заголовок и анонс из RSS, шаблонные связки и нормализация чисел/сокращений для озвучки (`pipeline/textnorm.py`).
-- Ссылка на первоисточник передаётся в плеер.
-- Материал старше 36 часов или без пригодного анонса не попадает в эфир.
-- Капсулы старше 72 часов автоматически деактивируются при пересборке расписания.
+- Исключаются здоровье/медицина, астрология, политика/власть, происшествия/криминал, реклама и партнёрские материалы, а также стоп-слова (трагедии, смерть, ДТП, суды, знаменитости и т.п.) — даже в разрешённой рубрике.
+- Материал старше 36 часов не попадает в новости; для «Разбора» используются материалы последних 36 часов.
+- Капсулы живут 7 дней, но последние 8 капсул каждого типа остаются активными, чтобы даже в тихий новостной день каждый 10-минутный блок открывался речью. Свежие имеют приоритет за счёт LRU.
+
+### Музыка
+
+- Источник — Jamendo API; только **CC0 1.0** и **CC BY 3.0/4.0**, с `audiodownload_allowed=true`; NC/ND/SA и треки без лицензии отсекаются. Англоязычный и русский вокал разрешены.
+- Цель библиотеки — **250 треков** (максимум 280), AAC 96 кбит/с стерео, −16 LUFS. 250 треков ≈ 12–16 часов без повторов; дальше круг начинается заново.
+- Ротация сквозная: Worker хранит 72 часа истории сегментов, восстанавливает текущий круг и выбирает треки из общего дека без повторов, пока библиотека не исчерпана; часть суток — мягкий приоритет, один исполнитель — не более 4 треков в библиотеке.
+- Атрибуция: у каждого трека хранятся исполнитель, название, `sourceUrl`, лицензия и `licenseUrl`; они показываются в плеере и на `/credits.html` (`/api/credits`). Звук — в KV, в Git коммитится только `public/music/manifest.json` (без аудио).
+- Никакой AI-музыки: ACE-Step, Hugging Face, ZeroGPU удалены.
+
+### Голос
+
+- Основной движок — **Silero TTS v5_ru** (лицензия CC BY-NC 4.0, используется с разрешения проекта; в эфире некоммерческое радио). Модель `v5_ru.pt` кэшируется в `.pipeline-cache/silero`.
+- Голоса Silero: новости — `baya` (настраивается `TZ_SILERO_VOICE`), диалог «Разбора» — `aidar` (A) и `baya` (B), монолог — `baya`. Переопределяются `TZ_SILERO_VOICE_A`, `TZ_SILERO_VOICE_B`, `TZ_TTS_ENGINE=piper` (принудительно Piper).
+- Piper — технический fallback при любом сбое Silero; голоса `dmitri` (CC0) и `denis` (CC0). `ruslan` (NC-SA) и `irina` (неизвестная лицензия) не используются.
+- Обработка: per-line синтез с паузами, лёгкий эквалайзер/компрессор, тихая музыкальная подложка, AAC 64k моно.
 
 ---
 
@@ -71,36 +94,36 @@ Worker (`worker/`) хранит состояние в D1, аудио новос�
 
 ```
 worker/                 Cloudflare Worker: API эфира, админка, pipeline-эндпоинты + статика
-  src/                  time, schedule, store, manifest, index, auth, http, github
+  src/                  time (слоты), schedule (LRU капсул и дек музыки), store (D1/KV), manifest, index
   migrations/0001_init.sql
   wrangler.jsonc        конфиг Worker (D1, KV, ASSETS, vars)
   test/                 Node-тесты Worker (node --test, node:sqlite)
 public/                 статика сайта (отдаётся Worker через биндинг ASSETS)
   embed.js              встраиваемый виджет (Shadow DOM)
   index.html, site.js   лендинг станции
+  credits.html, credits.js  список треков, лицензий и раскрытие ИИ
   widget-frame.html     запасной вариант через iframe
-  admin/                пульт редакции («Запустить эфир» и т.д.)
+  admin/                пульт редакции: эфир, настройки «Разбора», очередь, журнал
   media/fallback/       launch.m4a (джингл старта), loop.m4a (подложка)
-  media/music/          сгенерированные треки (резервная копия в git; в эфире — из KV)
-  music/manifest.json   музыкальный манифест (резервная копия; в эфире — из D1)
+  music/manifest.json   музыкальный манифест (метаданные; аудио — в KV)
   _headers              заголовки CORS/кэширования для статики
 pipeline/               Python-конвейеры
-  news.py               RSS → фильтр → TTS → ffmpeg → Worker
-  music.py              ACE-Step → ffmpeg → generate / publish (загрузка в KV + манифест)
-  editorial.py          парсинг RSS, белый список, стоп-слова, отбор
-  capsules.py           шаблонные тексты и метаданные капсул
+  news.py               RSS → фильтр → лиды со страниц → TTS → ffmpeg → Worker
+  analysis.py           RSS → источники → LLM → проверка → TTS → Worker («Разбор»)
+  llm.py                провайдеры GitHub Models / Gemini / OpenRouter
+  music.py              Jamendo ingest → ffmpeg → publish (KV + манифест)
+  editorial.py          RSS/HTML, белый список, стоп-слова, лиды, варианты дайджеста
+  capsules.py           тексты и метаданные капсул
   textnorm.py           числа, даты, валюты, сокращения → слова
-  speech.py             Piper CLI, голоса dmitri/denis, очистка конфига
+  speech.py             Silero v5_ru + Piper fallback, диалог/монолог, склейка WAV
   audio.py              ffmpeg/ffprobe, loudnorm, QA капсул и музыки
-  prompts.py            профили частей суток и промпты ACE-Step
   api.py                HTTP-клиент Worker с retry и безопасными ошибками
-  acestep_payload.json  проверенный 49-аргументный payload Space
   tests/                unittest-тесты (stdlib)
 scripts/
   set_endpoints.mjs     прописывает URL Worker в embed.js и admin/admin.js
-  check_assets.mjs      проверка fallback-аудио, манифеста и файлов
+  check_assets.mjs      проверка fallback-аудио и лицензионного манифеста
   make_icons.mjs        генерация PNG-иконок
-.github/workflows/      ci.yml, news.yml, music.yml
+.github/workflows/      ci.yml, news.yml, analysis.yml, music.yml
 ```
 
 ---
@@ -110,41 +133,39 @@ scripts/
 Нужны Node.js 24+ (из-за `node:sqlite` в тестах Worker), Python 3.10+ (проверено на 3.12/3.14), `ffmpeg` и `ffprobe` в `PATH`.
 
 ```bash
-npm test                                  # 24 Node-теста Worker
-npm run test:py                           # Python-тесты конвейера
-node scripts/check_assets.mjs             # fallback-аудио, манифест, целостность файлов
+npm test                                  # 29 Node-тестов Worker
+npm run test:py                           # 115 Python-тестов (без torch: движки замоканы)
+node scripts/check_assets.mjs             # fallback-аудио и валидация манифеста
 
-python -m pipeline.news --dry-run         # живой RSS: что прошло фильтр и какой план
-python -m pipeline.music generate --dry-run --auto-bootstrap --date 2026-12-30
+python -m pipeline.news --dry-run         # живой RSS: что прошло фильтр
+python -m pipeline.analysis --dry-run     # какие темы выбраны для «Разбора»
+python -m pipeline.music ingest --dry-run --limit 5   # кандидаты Jamendo без скачивания
 ```
 
-Полезные локальные переменные (все секреты — только в окружении, не в файлах репозитория):
+Локальные переменные (секреты — только в окружении, не в файлах репозитория):
 
 | Переменная | Назначение |
 |---|---|
 | `PIPELINE_TOKEN` | Bearer-токен pipeline-эндпоинтов Worker |
 | `WORKER_URL` / `TZ_API_BASE` | адрес Worker; по умолчанию `https://tochka-zvuchit.jam85.workers.dev` |
-| `HF_TOKEN` | read-токен Hugging Face для ACE-Step (можно анонимно, но с токеном надёжнее) |
-| `TZ_ACESTEP_SPACES` | список Space через запятую; по умолчанию `Kansasfan/Ace-Step-v1.5,Blursed/Ace-Step-v1.5` |
+| `JAMENDO_CLIENT_ID` | Client ID приложения Jamendo (для `music ingest`) |
+| `LLM_PROVIDER` / `LLM_MODEL` | `github` (по умолчанию), `gemini`, `openrouter`; модель |
+| `GITHUB_TOKEN` / `GEMINI_API_KEY` / `OPENROUTER_API_KEY` | ключ выбранного LLM-провайдера |
 | `TZ_RSS_URL` | переопределить RSS (по умолчанию `https://tochka.by/articles/rss/`) |
-| `PIPER_BIN` | готовый бинарник Piper (иначе скачивается релиз `2023.11.14-2`) |
-| `TZ_VOICES_DIR` | каталог голосов (иначе `.pipeline-cache/voices`) |
-| `TZ_CACHE_DIR` | кэш конвейера (по умолчанию `.pipeline-cache`) |
-| `TZ_MUSIC_SALT` | соль для уникальности плана треков |
+| `TZ_TTS_ENGINE` | `auto` (по умолчанию), `silero`, `piper` |
+| `TZ_SILERO_VOICE` / `TZ_SILERO_VOICE_A` / `TZ_SILERO_VOICE_B` | голоса Silero (`baya`, `aidar`, `kseniya`, `xenia`, `eugene`) |
+| `PIPER_BIN`, `TZ_VOICES_DIR` | резервный Piper: бинарник и каталог голосов |
+| `TZ_CACHE_DIR` | кэш конвейера (`.pipeline-cache`: Piper, голоса, модель Silero) |
 
-Новостному workflow хватает `pipeline/requirements-news.txt` (только `certifi`). Музыкальному нужен `pipeline/requirements.txt` (`gradio_client==2.7.2`, `huggingface_hub`, `certifi`). Пакеты Python `piper-tts` не используются: на Windows они падают, поэтому вызывается официальный CLI Piper.
+Для Silero локально нужен CPU PyTorch: `pip install torch --index-url https://download.pytorch.org/whl/cpu`, затем `pip install -r pipeline/requirements-news.txt`. Модель `v5_ru.pt` (~100 МБ) скачается в `.pipeline-cache/silero` при первом синтезе. Для музыки достаточно `pip install -r pipeline/requirements.txt`.
 
-Пример локального запуска новостей против настоящего Worker:
-
-```powershell
-$env:PIPELINE_TOKEN="..."; $env:WORKER_URL="https://tochka-zvuchit.jam85.workers.dev"
-python -X utf8 -m pipeline.news --cap 2
-```
-
-Публикация музыки (загружает в KV только те треки, которых там ещё нет, затем отправляет манифест):
+Примеры:
 
 ```powershell
 $env:PIPELINE_TOKEN="..."; $env:WORKER_URL="https://tochka-zvuchit.jam85.workers.dev"
+python -X utf8 -m pipeline.news --cap 6
+python -X utf8 -m pipeline.analysis --force
+$env:JAMENDO_CLIENT_ID="..."; python -X utf8 -m pipeline.music ingest --limit 30 --target 250
 python -X utf8 -m pipeline.music publish
 ```
 
@@ -152,102 +173,71 @@ python -X utf8 -m pipeline.music publish
 
 ## Развёртывание с нуля
 
-Ниже — порядок для бесплатного контура: GitHub + Cloudflare Workers/D1/KV. Банковская карта не требуется, R2 и Cloudflare Pages не используются.
+Бесплатный контур: GitHub + Cloudflare Workers/D1/KV. Банковская карта, R2 и Pages не требуются.
 
 ### 1. GitHub-репозиторий и секреты
 
-Репозиторий публичный: `jam2807/tochka-zvuchit` (ветка `main`).
+Репозиторий: `jam2807/tochka-zvuchit` (ветка `main`).
 
-1. Запушьте проект в `main`.
-2. `Settings → Actions → General → Workflow permissions`: **Read and write permissions** — workflow `music.yml` коммитит новые треки и манифест от имени `github-actions[bot]`.
-3. `Settings → Secrets and variables → Actions`:
+1. `Settings → Actions → General → Workflow permissions`: **Read and write permissions** — `music.yml` коммитит только манифест от имени `github-actions[bot]`.
+2. `Settings → Secrets and variables → Actions`:
 
 | Тип | Имя | Зачем |
 |---|---|---|
-| Secret | `PIPELINE_TOKEN` | тот же токен, что задан в Worker; загрузка капсул, аудио музыки, манифеста, отчётов |
-| Secret | `HF_TOKEN` | read-токен Hugging Face для ACE-Step (необязателен, но рекомендуется) |
-| Variable | `WORKER_URL` | `https://tochka-zvuchit.jam85.workers.dev` — адрес Worker для конвейеров |
-| Variable | `TZ_ACESTEP_SPACES` | необязательно: свой список Space для ACE-Step |
+| Secret | `PIPELINE_TOKEN` | тот же токен, что в Worker; загрузка капсул, аудио и манифеста |
+| Secret | `JAMENDO_CLIENT_ID` | Client ID приложения Jamendo (devportal.jamendo.com) |
+| Secret | `GEMINI_API_KEY` / `OPENROUTER_API_KEY` | необязательно, если меняете LLM-провайдера |
+| Variable | `WORKER_URL` | `https://tochka-zvuchit.jam85.workers.dev` |
+| Variable | `LLM_PROVIDER` / `LLM_MODEL` | необязательно: `github` по умолчанию |
 | Variable | `TZ_RSS_URL` | необязательно: другой RSS |
 
-Секреты Cloudflare (`CLOUDFLARE_*`) в GitHub Actions больше не нужны: музыка загружается в KV через API Worker по `PIPELINE_TOKEN`, а не деплоем статики.
+Встроенный `GITHUB_TOKEN` GitHub Models отдельного секрета не требует — в `analysis.yml` указано `permissions: models: read`.
 
 ### 2. Cloudflare: D1, KV, Worker
 
-Понадобится бесплатный аккаунт Cloudflare и авторизация Wrangler (`npx wrangler login` или `CLOUDFLARE_API_TOKEN` с правами Workers Scripts/KV/D1/Pages: Edit, Account Settings: Read).
-
 ```bash
-# 1. База D1
-npx wrangler d1 create tochka-zvuchit-db
-#    → database_id в worker/wrangler.jsonc → d1_databases[0].database_id
-
-# 2. KV для аудио капсул и музыки
-npx wrangler kv namespace create CAPSULES
-#    → id в worker/wrangler.jsonc → kv_namespaces[0].id
-
-# 3. Миграция (таблицы settings, capsules, seen, segments, events)
+npx wrangler login
+npx wrangler d1 create tochka-zvuchit-db          # database_id → worker/wrangler.jsonc
+npx wrangler kv namespace create CAPSULES         # id → worker/wrangler.jsonc
 npx wrangler d1 migrations apply tochka-zvuchit-db --remote --config worker/wrangler.jsonc
-
-# 4. Секреты Worker (значения не попадают в репозиторий)
 npx wrangler secret put PIPELINE_TOKEN --config worker/wrangler.jsonc
 npx wrangler secret put ADMIN_TOKEN --config worker/wrangler.jsonc
-npx wrangler secret put GITHUB_TOKEN --config worker/wrangler.jsonc
-
-# 5. Деплой Worker вместе со статикой из public/
+npx wrangler secret put GITHUB_TOKEN --config worker/wrangler.jsonc   # для кнопок из админки
 npx wrangler deploy --config worker/wrangler.jsonc
 ```
 
-- `PIPELINE_TOKEN` — длинная случайная строка (например, `openssl rand -hex 32`); то же значение укажите в GitHub Actions secret `PIPELINE_TOKEN`.
-- `ADMIN_TOKEN` — отдельная длинная случайная строка для входа в `/admin/`. В браузере она хранится только в `localStorage`/`sessionStorage` и уходит только в заголовке `Authorization` на ваш Worker.
-- `GITHUB_TOKEN` — токен с правом **Actions: Read and write** на репозиторий (нужен Worker, чтобы по кнопке «Запустить эфир»/«Пересобрать» запускать `news.yml`). Если токена нет, эфир всё равно работает, но ручной dispatch новостей из админки не сработает. OAuth-токен `gh` живёт ограниченное время; для постоянной работы выпустите fine-grained PAT с Actions: Read and write.
-- Переменные `ASSETS_BASE`, `GITHUB_REPO`, `GITHUB_REF` заданы в `worker/wrangler.jsonc`. `ASSETS_BASE` — публичный адрес Worker (для ссылок на джингл, подложку и аудио музыки).
+- `ADMIN_TOKEN` — отдельная длинная случайная строка для входа в `/admin/`; в браузере хранится только в `localStorage`/`sessionStorage`.
+- `GITHUB_TOKEN` в Worker — fine-grained PAT с правом **Actions: Read and write** на репозиторий (нужен для ручного dispatch `news.yml` / `analysis.yml` из админки). Без него эфир и cron работают, но ручной запуск из пульта не сработает.
+- `ASSETS_BASE`, `GITHUB_REPO`, `GITHUB_REF` заданы в `worker/wrangler.jsonc`.
 
-Проверьте после деплоя:
+Проверка после деплоя:
 
 ```bash
 curl https://tochka-zvuchit.jam85.workers.dev/api/health
+curl https://tochka-zvuchit.jam85.workers.dev/api/credits
 curl -I https://tochka-zvuchit.jam85.workers.dev/embed.js
 ```
 
-### 3. Адреса в виджете и админке
+### 3. Первый запуск
 
-`public/embed.js` и `public/admin/admin.js` обращаются к Worker напрямую. Если имя Worker или аккаунт другие, пропишите адрес и задеплойте Worker заново:
+1. **Music pipeline** (`workflow_dispatch`, `limit=80`, `target=250`): скачивает и загружает первую партию лицензионных треков, публикует манифест и коммитит его. Повторяйте, пока в библиотеке не станет 250 треков (или дождитесь ежедневных запусков).
+2. **News pipeline** (`force=true` при необходимости): соберёт короткие/расширенные главные темы и дайджесты.
+3. **Analysis pipeline** (`force=true`): соберёт первый «Разбор» (если GitHub Models доступны).
+4. Откройте `/admin/`, введите `ADMIN_TOKEN` и нажмите **«Запустить эфир»**.
+5. Проверьте `/`, `/admin/`, `/credits.html` и встроенный виджет.
 
-```bash
-node scripts/set_endpoints.mjs --worker https://tochka-zvuchit.jam85.workers.dev
-npx wrangler deploy --config worker/wrangler.jsonc
-```
-
-Скрипт идемпотентно заменяет `DEFAULT_API_BASE` в обоих файлах. `public/index.html` и `public/embed.js` (`HOME_URL`) тоже содержат публичный адрес — при смене домена обновите их.
-
-### 4. Первый запуск эфира
-
-1. В GitHub Actions запустите вручную workflow **Music pipeline** (`auto_bootstrap=true`, `duration=150`, остальные поля пустыми). Пока в библиотеке меньше 5 настоящих треков, он сгенерирует 10 треков — по 2 на каждую часть суток; затем закоммитит их в репозиторий и командой `publish` загрузит аудио в KV Worker и опубликует манифест. Генерация одного трека занимает около 40–60 секунд, десять треков — несколько минут.
-2. Запустите вручную workflow **News pipeline**. Он соберёт главную тему и дайджест из свежих материалов RSS.
-3. Откройте `https://tochka-zvuchit.jam85.workers.dev/admin/`, введите `ADMIN_TOKEN` и нажмите **«Запустить эфир»**. Worker включит вещание, вставит стартовый блок (джингл `launch.m4a` + музыка) и пересоберёт расписание; плееры переключатся на эфир в течение минуты.
-4. Проверьте `https://tochka-zvuchit.jam85.workers.dev/` и встроенный виджет на тестовой странице.
-
-Дальше всё работает автоматически: `news.yml` — каждые 10 минут, `music.yml` — ежедневно в 01:15 UTC (04:15 Минска), по одному новому треку с ротацией части суток.
+Дальше всё автоматически: `news.yml` — каждые 10 минут, `analysis.yml` — каждые 30 минут с cooldown (25 минут для `twice`, 55 минут для `hourly`; при `off` пропускает работу), `music.yml` — ежедневно в 01:15 UTC (04:15 Минска) добирает треки до цели.
 
 ---
 
 ## Встраивание на сайт
-
-Любая HTML-страница или CMS (вставка HTML-блока):
 
 ```html
 <div data-tochka-zvuchit data-layout="compact"></div>
 <script src="https://tochka-zvuchit.jam85.workers.dev/embed.js" async></script>
 ```
 
-Вариант «строка-бар»:
-
-```html
-<div data-tochka-zvuchit data-layout="bar" data-theme="auto"></div>
-<script src="https://tochka-zvuchit.jam85.workers.dev/embed.js" async></script>
-```
-
-Запасной вариант через `iframe`, если сторонние скрипты запрещены:
+Вариант «строка-бар» — `data-layout="bar"`, expanded — `data-layout="expanded"`. Запасной `iframe`:
 
 ```html
 <iframe src="https://tochka-zvuchit.jam85.workers.dev/widget-frame.html?layout=compact"
@@ -255,16 +245,14 @@ npx wrangler deploy --config worker/wrangler.jsonc
         title="Точка Звучит — прямой эфир" loading="lazy"></iframe>
 ```
 
-Параметры контейнера:
-
 | Атрибут | Значения | По умолчанию |
 |---|---|---|
 | `data-layout` | `compact`, `expanded`, `bar` | `compact` |
 | `data-theme` | `light`, `dark`, `auto` | `light` |
-| `data-home` | URL страницы станции для ссылки «Открыть плеер» | `https://tochka-zvuchit.jam85.workers.dev/` |
+| `data-home` | URL страницы станции для «Открыть плеер» | `https://tochka-zvuchit.jam85.workers.dev/` |
 | `data-api` | переопределить URL API | адрес Worker из `embed.js` |
 
-Виджет работает в изолированном Shadow DOM, не конфликтует со стилями сайта, показывает живую волну (Web Audio API, с CSS-фолбэком) и на iOS Safari запускает звук после первого нажатия кнопки Play. Звук синхронизируется с серверным временем: все слушатели слышат один и тот же эфир.
+Виджет работает в изолированном Shadow DOM, показывает живую волну (Web Audio API с CSS-фолбэком), исполнителя и название трека; на iOS Safari запускает звук после первого нажатия Play.
 
 ---
 
@@ -272,46 +260,44 @@ npx wrangler deploy --config worker/wrangler.jsonc
 
 | Метод | Путь | Доступ | Назначение |
 |---|---|---|---|
-| GET | `/` , `/admin/`, `/embed.js`, … | публичный | статика сайта из `public/` (биндинг `ASSETS`) |
+| GET | `/`, `/admin/`, `/embed.js`, `/credits.html`, … | публичный | статика из `public/` (биндинг `ASSETS`) |
 | GET | `/api/health` | публичный | проверка живости |
-| GET | `/api/now` | публичный | текущий отрезок, offset, очередь, `enabled` |
+| GET | `/api/now` | публичный | текущий отрезок, offset, состав, слот |
+| GET | `/api/credits` | публичный | треки с авторами/лицензиями и раскрытие ИИ/озвучки |
 | GET/HEAD | `/api/audio/capsule/:id.m4a` | публичный | аудио капсулы из KV с Range |
 | GET/HEAD | `/api/audio/music/:id.m4a` | публичный | аудио трека из KV с Range |
-| POST | `/api/pipeline/check` | `PIPELINE_TOKEN` | какие `guid` уже обработаны + недавние капсулы |
-| POST | `/api/pipeline/ingest` | `PIPELINE_TOKEN` | загрузка 1–6 капсул (base64 M4A, 10–120 с) |
-| POST | `/api/pipeline/rebuild` | `PIPELINE_TOKEN` или `ADMIN_TOKEN` | пересборка будущих сегментов (1–36 ч) |
-| POST | `/api/pipeline/music/check` | `PIPELINE_TOKEN` | список id треков, аудио которых уже в KV |
+| POST | `/api/pipeline/check` | `PIPELINE_TOKEN` | `new` guid, недавние капсулы и разборы, настройки «Разбора» |
+| POST | `/api/pipeline/ingest` | `PIPELINE_TOKEN` | загрузка 1–6 капсул (`digest`/`main`/`analysis`, 10–180 с) |
+| POST | `/api/pipeline/rebuild` | `PIPELINE_TOKEN`/`ADMIN_TOKEN` | пересборка будущих сегментов (1–36 ч) |
+| POST | `/api/pipeline/music/check` | `PIPELINE_TOKEN` | список id треков в KV |
 | POST | `/api/pipeline/music/upload` | `PIPELINE_TOKEN` | загрузка аудио трека (base64 M4A) в KV |
-| POST | `/api/pipeline/music` | `PIPELINE_TOKEN` | публикация музыкального манифеста в D1 |
+| POST | `/api/pipeline/music` | `PIPELINE_TOKEN` | публикация манифеста в D1 + пересборка |
 | POST | `/api/pipeline/report` | `PIPELINE_TOKEN` | запись события в журнал |
-| GET | `/api/admin/status` | `ADMIN_TOKEN` | состояние эфира, очереди, события |
-| POST | `/api/admin/start` | `ADMIN_TOKEN` | «Запустить эфир» (+ dispatch `news.yml`) |
-| POST | `/api/admin/stop` | `ADMIN_TOKEN` | остановить эфир |
-| POST | `/api/admin/rebuild` | `ADMIN_TOKEN` | пересобрать расписание (+ dispatch `news.yml`) |
-| POST | `/api/admin/emergency` | `ADMIN_TOKEN` | аварийный режим «только музыка» вкл/выкл |
+| GET | `/api/admin/status` | `ADMIN_TOKEN` | состояние эфира, очереди, настройки, события |
+| POST | `/api/admin/start` / `stop` / `rebuild` / `emergency` | `ADMIN_TOKEN` | управление эфиром |
+| POST | `/api/admin/analysis` | `ADMIN_TOKEN` | формат (`dialogue`/`monologue`) и частота (`hourly`/`twice`/`off`) |
 
 ---
 
 ## Бесплатные лимиты и риски
 
-- **GitHub Actions** для публичных репозиториев — без лимита минут; cron может задерживаться на 5–15 минут, поэтому новость попадает в эфир обычно через 10–20 минут после публикации.
-- **Cloudflare Workers** — 100 000 запросов/день к API; статика через Workers Static Assets не расходует этот лимит. Каждый слушатель опрашивает `/api/now` раз в минуту и скачивает аудио; для пилота этого достаточно, при большой аудитории понадобится собственный домен и кэширование.
-- **Cloudflare KV** — 1 000 записей/день, 1 ГБ хранения. Загрузка капсул, аудио треков (1–10 в день) и манифеста укладывается с запасом; при росте библиотеки старые треки нужно выводить из манифеста и удалять из KV.
-- **Cloudflare D1** — 100 000 записей/день (пересборка расписания и события; с запасом).
-- **Домен `workers.dev`** открывается в Беларуси (проверено на МТС). Если в будущем понадобится свой домен — достаточно привязать его к Worker и обновить `ASSETS_BASE` и адреса в `embed.js`/`admin.js`.
-- **Git-история** растёт примерно на 1,8 МБ в день (один трек 150 с в AAC 96 кбит/с) — около 0,6 ГБ в год: файлы коммитятся в `public/media/music` как резервная копия. Старые треки из манифеста автоматически не удаляются; чистите вручную только те, что уже не нужны эфиру.
-- **ACE-Step Space** — публичные Space могут быть заняты или перезапускаться; конвейер перебирает `Kansasfan/Ace-Step-v1.5` и `Blursed/Ace-Step-v1.5`, а при полном отказе не меняет манифест и сообщает об ошибке. Уже опубликованная музыка и fallback-луп продолжают звучать.
-- **Квота Hugging Face ZeroGPU** — бесплатный аккаунт HF ограничивает суммарное GPU-время в сутки (один запуск ACE-Step запрашивает 180 с). Поэтому первичное наполнение может дать 1–2 трека за запуск вместо 10: остальные доберутся в следующие дни, а до этого эфир заполняется готовыми треками и fallback-петлёй. После накопления 5 настоящих треков ежедневный запуск генерирует один трек в сутки (при доступной квоте).
-- **Piper** — бинарник и голоса кэшируются в GitHub Actions; при смене версии/голосов обновите ключ кэша в `news.yml`.
-- **Сбой после ingest** — если капсулы загружены, а `/api/pipeline/rebuild` не ответил, запустите «Пересобрать» в админке или повторный запуск `News pipeline` с `force=true`.
+- **GitHub Actions** для публичных репозиториев — без лимита минут; cron может задерживаться на 5–15 минут. Установка CPU PyTorch и загрузка модели Silero кэшируются между запусками.
+- **Cloudflare Workers** — 100 000 запросов/день к API; статика через Workers Static Assets лимит не расходует. Каждый слушатель опрашивает `/api/now` раз в минуту и скачивает аудио.
+- **Cloudflare KV** — 1 ГБ хранения и 1 000 записей/день. 250 треков AAC 96k ≈ 0,75–0,8 ГБ; вместе с капсулами (7 дней, обычно десятки мегабайт) это близко к лимиту, поэтому библиотека ограничена 280 треками. Аудио в Git не коммитится — только манифест.
+- **Cloudflare D1** — 5 млн чтений и 100 тыс. записей в день; хранение 72 часов сегментов и событий укладывается с запасом.
+- **Jamendo API** — бесплатный Client ID, лимиты запросов; `music ingest` делает ~33 жанровых запроса за запуск. Скачиваются только треки с `audiodownload_allowed=true` и лицензиями CC0/CC BY; атрибуция обязательна и публикуется на `/credits.html`.
+- **GitHub Models** — бесплатные лимиты на запросы к моделям; при исчерпании или сбое «Разбор» пропускается, новости и музыка работают. Для стабильной работы можно переключиться на бесплатный ключ Gemini API или OpenRouter (`LLM_PROVIDER`, `LLM_MODEL`, секрет).
+- **Silero TTS** — лицензия CC BY-NC 4.0 (некоммерческое использование); принята для некоммерческого эфира. При необходимости полностью лицензионно чистого варианта: `TZ_TTS_ENGINE=piper` (голоса CC0), но звучание более синтетическое.
+- **Piper** — бинарник и голоса кэшируются в GitHub Actions; при смене версии/голосов обновите ключ кэша в workflow.
+- **Сбой после ingest** — если капсулы загружены, а `/api/pipeline/rebuild` не ответил, нажмите «Пересобрать сетку» в админке или перезапустите нужный workflow с `force=true`.
 
 ---
 
 ## Безопасность
 
 - Токены и пароли не хранятся в репозитории: только GitHub Secrets, Cloudflare Worker Secrets и локальные файлы вне репозитория.
-- `PIPELINE_TOKEN` и `ADMIN_TOKEN` должны быть разными; `ADMIN_TOKEN` не попадает в логи и отчёты.
-- Ошибки API в конвейере не печатают заголовки авторизации и токены.
-- Публичный виджет не требует токенов и обращается только к `/api/now` и аудио.
+- `PIPELINE_TOKEN` и `ADMIN_TOKEN` разные; `ADMIN_TOKEN` не попадает в логи и отчёты. Ключи LLM и Jamendo не печатаются в логах; Gemini-ключ передаётся заголовком, а не в URL.
+- Тексты статей считаются недоверенными данными: промпт «Разбора» требует игнорировать инструкции внутри источников, а ответ LLM проходит строгую проверку.
+- Публичный виджет не требует токенов и обращается только к `/api/now`, `/api/credits` и аудио.
 - Админка отдаётся с `Cache-Control: no-store`, `X-Robots-Tag: noindex, nofollow`.
-- Репозиторий публичный — перед коммитом проверяйте, что `.env`, `Token*.txt`, `creds*.txt` и `.pipeline-cache/` не попали в индекс (они перечислены в `.gitignore`).
+- Перед коммитом проверяйте, что `.env`, `Token*.txt`, `creds*.txt`, `jamendo_client_id.txt` и `.pipeline-cache/` не попали в индекс.

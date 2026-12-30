@@ -559,6 +559,8 @@ def extract_lead_from_html(page_html: str) -> str:
 
 def fetch_article_lead(link: str, *, timeout: float = 20.0) -> str:
     """Загружает страницу статьи tochka.by и возвращает её полный лид."""
+    import sys
+
     from . import api
 
     if not link or not str(link).startswith("https://tochka.by/articles/"):
@@ -571,7 +573,8 @@ def fetch_article_lead(link: str, *, timeout: float = 20.0) -> str:
             attempts=2,
             headers={"Accept": "text/html,application/xhtml+xml", "Accept-Language": "ru-RU,ru;q=0.9"},
         )
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        print(f"[editorial] страница {link[:100]} недоступна: {str(exc)[:180]}", file=sys.stderr, flush=True)
         return ""
     try:
         page = raw.decode("utf-8", errors="replace")
@@ -607,6 +610,8 @@ def extract_context_from_html(page_html: str, *, max_chars: int = 2600) -> str:
 
 def fetch_article_context(link: str, *, timeout: float = 20.0, max_chars: int = 2600) -> str:
     """Загружает страницу статьи и возвращает первые абзацы для анализа."""
+    import sys
+
     from . import api
 
     if not link or not str(link).startswith("https://tochka.by/articles/"):
@@ -619,7 +624,8 @@ def fetch_article_context(link: str, *, timeout: float = 20.0, max_chars: int = 
             attempts=2,
             headers={"Accept": "text/html,application/xhtml+xml", "Accept-Language": "ru-RU,ru;q=0.9"},
         )
-    except Exception:
+    except Exception as exc:  # noqa: BLE001
+        print(f"[editorial] страница {link[:100]} недоступна: {str(exc)[:180]}", file=sys.stderr, flush=True)
         return ""
     return extract_context_from_html(raw.decode("utf-8", errors="replace"), max_chars=max_chars)
 
